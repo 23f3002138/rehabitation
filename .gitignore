@@ -13,6 +13,9 @@ test_rehab_system.db
 session_logs/
 reports/
 
+# Ignored Documentation Files
+rehax/README.md
+
 # Python Bytecode & Caches
 __pycache__/
 *.py[cod]
