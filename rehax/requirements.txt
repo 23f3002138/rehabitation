@@ -1,0 +1,15 @@
+# Rehax modular backend.
+#
+# The multi-process bus is pure standard library — NO third-party package needed
+# to run the hub, sensors (simulated), fusion, recorder, or games.
+
+PyYAML>=6.0        # optional: fusion reads config/devices.yaml if present
+
+# Dev / test
+jsonschema>=4.0    # validate frames against schema/skeleton_frame.schema.json
+pytest>=7.0
+
+# --- real sensor drivers (install per machine, only for --real) ---
+# mediapipe            # real webcam / laptop / insta360 pose  (rehax.capture.*  --real)
+# opencv-python        # camera capture for the MediaPipe path
+# pykinect2            # real Kinect V2 body tracking          (rehax.capture.kinect --real)

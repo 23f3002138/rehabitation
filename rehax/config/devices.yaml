@@ -1,0 +1,27 @@
+# Rehax deployment config.
+#
+# `calibration` maps each capture source_id to the rigid transform that puts its
+# coordinates into the shared world space. Values here are examples — replace
+# them with the output of your extrinsic calibration step.
+#
+# translation:        [x, y, z] in metres, added after rotation
+# rotation_euler_deg: [rx, ry, rz] optional; omit for no rotation
+
+fusion:
+  publish_hz: 30
+  max_age: 0.15        # seconds; a source's frame older than this is ignored
+  min_confidence: 0.30 # joints below this are not fused
+
+calibration:
+  kinect-01:
+    translation: [0.0, 0.0, 0.0]           # Kinect defines the world origin
+  webcam4k-01:
+    translation: [1.20, 0.05, -0.30]
+    rotation_euler_deg: [0.0, -35.0, 0.0]  # angled in from the side
+  insta360-01:
+    translation: [0.0, 2.40, 0.0]          # ceiling-mounted, looking down
+    rotation_euler_deg: [-90.0, 0.0, 0.0]
+  laptop-01:
+    translation: [0.0, 0.75, -1.10]        # on the desk in front of patient
+  imu-right-arm:
+    translation: [0.0, 0.0, 0.0]           # positions arrive already body-relative

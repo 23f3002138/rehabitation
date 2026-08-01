@@ -1,0 +1,262 @@
+/* ================= Kinect Rehab Suite — White Studio UI ================= */
+:root {
+  --bg: #eef1f6;
+  --card: #ffffff;
+  --card2: #f6f8fb;
+  --line: #e2e8f0;
+  --text: #1e293b;
+  --muted: #64748b;
+  --accent: #2563eb;
+  --accent-ink: #ffffff;
+  --green: #16a34a;
+  --orange: #ea580c;
+  --red: #dc2626;
+  --violet: #7c3aed;
+  --shadow: 0 1px 2px rgba(15,23,42,.04), 0 8px 24px rgba(15,23,42,.06);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", system-ui, sans-serif;
+  min-height: 100vh;
+}
+#app { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.hidden { display: none !important; }
+
+/* ---------- top bar ---------- */
+#topbar {
+  display: flex; align-items: center; gap: 24px;
+  padding: 14px 28px; border-bottom: 1px solid var(--line);
+  background: rgba(255,255,255,.92); backdrop-filter: blur(8px);
+  position: sticky; top: 0; z-index: 50; box-shadow: var(--shadow);
+}
+.brand { display: flex; align-items: center; gap: 10px; }
+.brand-dot { width: 12px; height: 12px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 12px rgba(37,99,235,.5); }
+.brand h1 { font-size: 16px; letter-spacing: 2px; color: var(--text); }
+#nav { display: flex; gap: 6px; flex: 1; }
+.nav-btn {
+  background: none; border: none; color: var(--muted); font: inherit;
+  font-weight: 700; padding: 8px 16px; border-radius: 8px; cursor: pointer;
+}
+.nav-btn:hover { color: var(--text); background: var(--card2); }
+.nav-btn.active { color: #fff; background: var(--accent); }
+.top-right { display: flex; align-items: center; gap: 10px; }
+.pill { font-size: 12px; font-weight: 700; padding: 4px 12px; border-radius: 999px; }
+.pill-muted { background: var(--card2); color: var(--muted); border: 1px solid var(--line); }
+.pill-ok    { background: rgba(22,163,74,.12); color: var(--green); }
+.pill-warn  { background: rgba(234,88,12,.12); color: var(--orange); }
+.pill-err   { background: rgba(220,38,38,.12); color: var(--red); }
+
+/* ---------- generic ---------- */
+.page { display: flex; gap: 16px; padding: 16px 24px; flex: 1; align-items: stretch; min-height: 0; }
+/* pages that can exceed the viewport scroll internally, not the whole document */
+#page-games, #page-reports { overflow-y: auto; }
+.panel {
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: 14px; padding: 16px; overflow: hidden; box-shadow: var(--shadow);
+}
+.panel-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 10px; }
+.panel h2 { font-size: 14px; letter-spacing: 1px; text-transform: uppercase; color: var(--text); }
+.hint { color: var(--muted); font-size: 12px; }
+label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; font-weight: 600; }
+select, input {
+  width: 100%; background: var(--card2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: inherit;
+}
+.row { display: flex; gap: 8px; align-items: center; }
+.col { flex: 1; }
+.btn {
+  border: none; border-radius: 8px; padding: 10px 18px; font: inherit;
+  font-weight: 700; cursor: pointer; transition: transform .06s, filter .15s, box-shadow .15s;
+}
+.btn:active { transform: scale(.97); }
+.btn-primary { background: var(--green); color: #fff; box-shadow: 0 4px 12px rgba(22,163,74,.28); }
+.btn-primary.stop { background: var(--orange); box-shadow: 0 4px 12px rgba(234,88,12,.28); }
+.btn-primary:hover { filter: brightness(1.06); }
+.btn-ghost { background: var(--card2); color: var(--muted); border: 1px solid var(--line); }
+.btn-ghost:hover { color: var(--text); border-color: var(--accent); }
+.btn.small { padding: 5px 10px; font-size: 12px; }
+
+/* ---------- live page ---------- */
+.side-panel { width: 320px; flex-shrink: 0; overflow-y: auto; min-height: 0; }
+.main-panel { flex: 1.4; display: flex; flex-direction: column; min-width: 380px; min-height: 0; }
+#skeleton-canvas {
+  width: 100%; aspect-ratio: 4 / 5; max-height: 62vh;
+  align-self: center; border-radius: 10px; background: #0b1220;
+}
+.coords-panel { flex: 1; display: flex; flex-direction: column; min-width: 340px; min-height: 0; }
+.coords-log {
+  flex: 1; min-height: 0; overflow-y: auto; background: #0b1220; border-radius: 10px;
+  font-family: "Cascadia Mono", Consolas, monospace; font-size: 11px;
+  line-height: 1.5; padding: 10px; color: #7dd3fc; white-space: pre;
+}
+.coords-log .frame-head { color: #38bdf8; font-weight: 700; }
+.feedback {
+  margin-top: 14px; padding: 10px 12px; border-radius: 8px;
+  background: var(--card2); color: var(--accent); font-weight: 600; font-size: 13px;
+  min-height: 40px; border: 1px solid var(--line);
+}
+.warning {
+  margin-top: 10px; padding: 10px 12px; border-radius: 8px;
+  background: rgba(220,38,38,.08); color: var(--red); font-weight: 700; font-size: 13px;
+  border: 1px solid rgba(220,38,38,.25);
+}
+.metric-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }
+.metric {
+  background: var(--card2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 4px;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+}
+.metric-label { font-size: 10px; color: var(--muted); letter-spacing: 1px; font-weight: 700; }
+.metric-value { font-size: 18px; font-weight: 800; color: var(--text); }
+.metric-value.big { font-size: 30px; }
+.accent { color: var(--accent); } .orange { color: var(--orange); }
+.green { color: var(--green); } .red { color: var(--red); }
+
+/* ---------- games hub ---------- */
+#page-games { flex-direction: column; }
+.hub-title { font-size: 22px; margin-bottom: 4px; color: var(--text); }
+.hub-sub { color: var(--muted); margin-bottom: 20px; }
+.hub-count {
+  font-size: 13px; background: var(--accent); color: #fff;
+  border-radius: 999px; padding: 2px 12px; vertical-align: middle; margin-left: 8px;
+}
+.arcade-filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.filter-chip {
+  background: var(--card); border: 1px solid var(--line); color: var(--muted);
+  font: inherit; font-size: 12px; font-weight: 700; border-radius: 999px;
+  padding: 6px 14px; cursor: pointer;
+}
+.filter-chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.game-cards {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 14px;
+}
+.game-card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+  padding: 18px; cursor: pointer; transition: transform .12s, border-color .12s, box-shadow .12s;
+  position: relative; overflow: hidden; box-shadow: var(--shadow);
+}
+.game-card:hover { transform: translateY(-3px); border-color: var(--accent); }
+.game-card .icon { font-size: 34px; }
+.game-card h3 { margin: 10px 0 4px; font-size: 16px; color: var(--text); }
+.game-card p { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.game-card .tag {
+  display: inline-block; font-size: 11px; font-weight: 700;
+  color: var(--accent); background: rgba(37,99,235,.10);
+  padding: 3px 10px; border-radius: 999px;
+}
+.game-card .tag.plane-tag {
+  color: #0284c7; background: rgba(56,189,248,.14);
+}
+
+/* ---------- game screen (dark immersive viewport, white chrome around it) ---------- */
+#game-screen { display: flex; flex-direction: column; gap: 12px; flex: 1; }
+.game-top { display: flex; align-items: center; gap: 16px; }
+.game-title-block { flex: 1; }
+.game-title-block h2 { font-size: 20px; color: var(--text); }
+.game-title-block span { color: var(--muted); font-size: 13px; }
+.game-session-controls { display: flex; gap: 8px; align-items: center; }
+.game-session-controls select { width: 90px; }
+.game-stage-wrap {
+  position: relative; flex: 1; min-height: 460px; border-radius: 18px; overflow: hidden;
+  background: #0b1220; box-shadow: var(--shadow); border: 1px solid var(--line);
+}
+#game-canvas { width: 100%; height: 100%; display: block; }
+
+/* top HUD: LEVEL + SCORE badge (glassy, like the reference screenshots) */
+#game-hud-top, #game-hud-left {
+  position: absolute; top: 16px; display: flex; gap: 10px; pointer-events: none;
+}
+#game-hud-top { right: 16px; }
+#game-hud-left { left: 16px; }
+.level-card {
+  background: rgba(255,255,255,.94); border-radius: 12px; padding: 8px 18px;
+  text-align: center; min-width: 92px; box-shadow: 0 4px 16px rgba(0,0,0,.25);
+}
+.level-card .lc-label { font-size: 10px; letter-spacing: 1.5px; color: #64748b; font-weight: 800; }
+.level-card .lc-value { font-size: 24px; font-weight: 900; color: #0f172a; }
+.level-card.score .lc-value { color: var(--accent); }
+
+/* bottom-left mini live skeleton inset (mirrors the therapist camera inset) */
+#camera-inset {
+  position: absolute; left: 16px; bottom: 76px; width: 168px; height: 110px;
+  background: #0f172a; border-radius: 10px; overflow: hidden;
+  border: 2px solid rgba(255,255,255,.85); box-shadow: 0 4px 16px rgba(0,0,0,.3);
+}
+#camera-inset canvas { width: 100%; height: 100%; }
+#camera-inset .live-dot {
+  position: absolute; top: 6px; left: 8px; width: 8px; height: 8px; border-radius: 50%;
+  background: #ef4444; box-shadow: 0 0 6px #ef4444; animation: blink 1.4s infinite;
+}
+@keyframes blink { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+
+/* center feedback banners */
+.game-banner {
+  position: absolute; top: 46%; left: 50%; transform: translate(-50%, -50%);
+  font-size: 30px; font-weight: 900; padding: 16px 34px; border-radius: 16px;
+  background: rgba(15,23,42,.88); border: 2px solid var(--green); color: #fff;
+  animation: pop .5s ease; pointer-events: none; text-align: center;
+}
+.game-banner.bad { border-color: var(--red); }
+.game-banner.info { border-color: var(--accent); }
+@keyframes pop { 0% { transform: translate(-50%,-50%) scale(.6); opacity: 0; }
+                 100% { transform: translate(-50%,-50%) scale(1); opacity: 1; } }
+#countdown-overlay {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  background: rgba(15,23,42,.55); font-size: 130px; font-weight: 900; color: #fff;
+  text-shadow: 0 6px 30px rgba(0,0,0,.5);
+}
+
+/* ---------- bottom control bar (video-player style) ---------- */
+#control-bar {
+  position: absolute; left: 12px; right: 12px; bottom: 12px; height: 52px;
+  background: rgba(15,23,42,.82); backdrop-filter: blur(6px);
+  border-radius: 12px; display: flex; align-items: center; gap: 14px; padding: 0 16px;
+  color: #fff;
+}
+.ctl-btn {
+  background: none; border: none; color: #fff; cursor: pointer;
+  width: 34px; height: 34px; border-radius: 8px; font-size: 17px;
+  display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+}
+.ctl-btn:hover { background: rgba(255,255,255,.14); }
+.ctl-btn.active { background: var(--accent); }
+.ctl-spacer { flex: 1; }
+.ctl-status { font-size: 13px; font-variant-numeric: tabular-nums; color: #cbd5e1; }
+.ctl-pop {
+  position: absolute; bottom: 66px; right: 12px; background: #fff; color: var(--text);
+  border-radius: 12px; padding: 14px 16px; box-shadow: 0 8px 30px rgba(0,0,0,.3); width: 210px;
+}
+.ctl-pop label { margin: 10px 0 4px; }
+.ctl-pop label:first-child { margin-top: 0; }
+
+.game-feedback { margin-top: 0; }
+.game-overlay {
+  position: absolute; inset: 0; background: rgba(15,23,42,.55);
+  display: flex; align-items: center; justify-content: center;
+}
+.overlay-card {
+  background: #fff; color: var(--text); border-radius: 16px;
+  padding: 30px 40px; text-align: center; min-width: 340px; box-shadow: var(--shadow);
+}
+.overlay-card h2 { margin-bottom: 16px; }
+#overlay-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 26px;
+  margin-bottom: 22px; text-align: left; color: var(--text); }
+#overlay-stats div b { color: var(--accent); }
+
+/* ---------- reports ---------- */
+.reports-panel { flex: 1; overflow: auto; }
+#sessions-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+#sessions-table th {
+  text-align: left; color: var(--muted); font-size: 11px; letter-spacing: 1px;
+  text-transform: uppercase; padding: 8px 10px; border-bottom: 1px solid var(--line);
+}
+#sessions-table td { padding: 9px 10px; border-bottom: 1px solid var(--line); color: var(--text); }
+#sessions-table tr:hover td { background: var(--card2); }
+
+@media (max-width: 1100px) {
+  .page { flex-wrap: wrap; }
+  .side-panel { width: 100%; }
+}

@@ -1,0 +1,53 @@
+# ==========================================
+# Git Ignore Configuration for RehabilitationSystem
+# ==========================================
+
+# Database files (SQLite)
+*.db
+*.sqlite
+*.sqlite3
+rehab_system.db
+test_rehab_system.db
+
+# Generated reports & patient session logs
+session_logs/
+reports/
+
+# Python Bytecode & Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual Environments
+venv/
+.venv/
+env/
+ENV/
+
+# Environment Variables & Secrets
+.env
+.env.local
+*.key
+*.pem
+
+# IDE & Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS Generated Files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Unity temporary & cache folders (if applicable)
+unity/[Ll]ibrary/
+unity/[Tt]emp/
+unity/[Oo]bj/
+unity/[Bb]uild/
+unity/[Bb]uilds/
+unity/[Ll]ogs/
+unity/UserSettings/
+unity/MemoryCaptures/

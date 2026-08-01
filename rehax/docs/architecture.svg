@@ -1,0 +1,107 @@
+<svg viewBox="0 0 1040 780" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="arw" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#5b6470"/>
+    </marker>
+    <style>
+      .lbl{font-size:13px;fill:#1d2530;font-weight:600}
+      .sub{font-size:11px;fill:#5b6470}
+      .topic{font-size:11px;fill:#0b6b53;font-weight:600}
+      .layer{font-size:12px;fill:#8a94a3;font-weight:700;letter-spacing:1px}
+      .note{font-size:11px;fill:#6b7280}
+      .box{rx:10;ry:10}
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1040" height="780" fill="#f7f9fc"/>
+  <text x="30" y="40" font-size="20" font-weight="700" fill="#111827">Rehax — modular motion-tracking &amp; rehab-game architecture</text>
+  <text x="30" y="62" class="note">Each block runs in its own process / terminal. They are connected only by the message bus — no block imports another.</text>
+
+  <!-- CAPTURE LAYER -->
+  <text x="30" y="100" class="layer">CAPTURE  (one server per sensor · publishes raw.&lt;id&gt; in its own 'device' space)</text>
+  <g>
+    <rect class="box" x="30"  y="112" width="180" height="70" fill="#e8f0fe" stroke="#4285f4"/>
+    <text x="120" y="140" text-anchor="middle" class="lbl">Kinect</text>
+    <text x="120" y="160" text-anchor="middle" class="sub">full body · depth · high conf</text>
+
+    <rect class="box" x="222" y="112" width="180" height="70" fill="#e8f0fe" stroke="#4285f4"/>
+    <text x="312" y="140" text-anchor="middle" class="lbl">4K Webcam</text>
+    <text x="312" y="160" text-anchor="middle" class="sub">RGB pose · weak depth</text>
+
+    <rect class="box" x="414" y="112" width="180" height="70" fill="#e8f0fe" stroke="#4285f4"/>
+    <text x="504" y="140" text-anchor="middle" class="lbl">Insta360</text>
+    <text x="504" y="160" text-anchor="middle" class="sub">wide FOV · medium conf</text>
+
+    <rect class="box" x="606" y="112" width="180" height="70" fill="#e8f0fe" stroke="#4285f4"/>
+    <text x="696" y="140" text-anchor="middle" class="lbl">Laptop Webcam</text>
+    <text x="696" y="160" text-anchor="middle" class="sub">upper body only</text>
+
+    <rect class="box" x="798" y="112" width="212" height="70" fill="#e8f0fe" stroke="#4285f4"/>
+    <text x="904" y="140" text-anchor="middle" class="lbl">IMU Bands</text>
+    <text x="904" y="160" text-anchor="middle" class="sub">banded joints · occlusion-proof</text>
+  </g>
+
+  <!-- arrows capture -> bus -->
+  <g stroke="#5b6470" stroke-width="1.5" marker-end="url(#arw)">
+    <line x1="120" y1="182" x2="120" y2="236"/>
+    <line x1="312" y1="182" x2="312" y2="236"/>
+    <line x1="504" y1="182" x2="504" y2="236"/>
+    <line x1="696" y1="182" x2="696" y2="236"/>
+    <line x1="904" y1="182" x2="904" y2="236"/>
+  </g>
+  <text x="520" y="212" text-anchor="middle" class="topic">publish  raw.&lt;source_id&gt;</text>
+
+  <!-- MESSAGE BUS -->
+  <rect class="box" x="30" y="240" width="980" height="52" fill="#111827"/>
+  <text x="520" y="266" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">MESSAGE BUS   ·   pub/sub   ·   InMemoryBus (dev)  ↔  stdlib TCP hub (prod)</text>
+  <text x="520" y="283" text-anchor="middle" font-size="11" fill="#9aa4b2">topics:  raw.*   (per device)      fused   (merged truth)</text>
+
+  <!-- FUSION -->
+  <g stroke="#5b6470" stroke-width="1.5" marker-end="url(#arw)">
+    <line x1="300" y1="292" x2="300" y2="336"/>
+  </g>
+  <text x="300" y="322" text-anchor="middle" class="topic">subscribe raw.*</text>
+
+  <rect class="box" x="90" y="340" width="420" height="118" fill="#fef7e0" stroke="#f9ab00"/>
+  <text x="300" y="366" text-anchor="middle" class="lbl">FUSION SERVICE</text>
+  <text x="110" y="388" class="sub">1 · time-align (drop stale frames beyond max_age)</text>
+  <text x="110" y="406" class="sub">2 · calibrate every source into one WORLD space</text>
+  <text x="110" y="424" class="sub">3 · per joint: confidence-weighted average</text>
+  <text x="110" y="442" class="sub">4 · joints nobody measured are left OUT (never invented)</text>
+
+  <g stroke="#5b6470" stroke-width="1.5" marker-end="url(#arw)">
+    <line x1="300" y1="458" x2="300" y2="500"/>
+  </g>
+  <text x="300" y="482" text-anchor="middle" class="topic">publish  fused  (world space)</text>
+
+  <!-- second bus tap (visual) -->
+  <rect x="30" y="504" width="980" height="4" fill="#c7ced8"/>
+
+  <!-- CONSUMERS -->
+  <text x="30" y="540" class="layer">CONSUMERS  (subscribe 'fused' · fully decoupled from how many sensors exist)</text>
+
+  <g stroke="#5b6470" stroke-width="1.5" marker-end="url(#arw)">
+    <line x1="250" y1="508" x2="250" y2="560"/>
+    <line x1="760" y1="508" x2="760" y2="560"/>
+  </g>
+  <text x="250" y="534" text-anchor="middle" class="topic">subscribe fused</text>
+  <text x="760" y="534" text-anchor="middle" class="topic">subscribe fused</text>
+
+  <rect class="box" x="70" y="564" width="360" height="150" fill="#e6f4ea" stroke="#34a853"/>
+  <text x="250" y="590" text-anchor="middle" class="lbl">GAME  (per exercise)</text>
+  <text x="90" y="612" class="sub">region trim → keep only joints this exercise needs</text>
+  <text x="90" y="630" class="sub">confidence gate → ignore guessed / occluded joints</text>
+  <text x="90" y="652" class="note">upper-body game reacts to arms only —</text>
+  <text x="90" y="668" class="note">lower body is NOT rendered (no hallucinated motion)</text>
+  <text x="90" y="690" class="sub">e.g. ShoulderFlexionGame → counts reps</text>
+
+  <rect class="box" x="580" y="564" width="380" height="150" fill="#fce8e6" stroke="#ea4335"/>
+  <text x="770" y="590" text-anchor="middle" class="lbl">RECORDER  (clinical)</text>
+  <text x="600" y="612" class="sub">logs EVERY joint — upper AND lower — to JSONL</text>
+  <text x="600" y="630" class="sub">tracks per-joint range of motion</text>
+  <text x="600" y="652" class="note">captures what the game ignores, so the doctor</text>
+  <text x="600" y="668" class="note">still gets full-body parameters + a report</text>
+  <text x="600" y="690" class="sub">→ doctor's report / analysis</text>
+
+  <text x="30" y="748" class="note">Key rule: capture &amp; recording are separate from rendering. Track the whole body always; only drive the game from the relevant, high-confidence joints.</text>
+</svg>

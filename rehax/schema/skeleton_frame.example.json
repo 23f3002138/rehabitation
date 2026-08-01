@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "frame_id": "kinect-01:000123",
+  "source_id": "kinect-01",
+  "source_type": "kinect",
+  "captured_at": 1785500000.125,
+  "coordinate_space": "device",
+  "unit": "meters",
+  "subject_id": "patient-123",
+  "joints": {
+    "SpineBase":     { "x": 0.00, "y": 0.00, "z": 2.50, "confidence": 0.98, "tracked": true },
+    "SpineShoulder": { "x": 0.00, "y": 0.55, "z": 2.50, "confidence": 0.97, "tracked": true },
+    "Head":          { "x": 0.00, "y": 0.72, "z": 2.49, "confidence": 0.95, "tracked": true },
+    "ShoulderRight": { "x": 0.19, "y": 0.52, "z": 2.51, "confidence": 0.96, "tracked": true },
+    "ElbowRight":    { "x": 0.28, "y": 0.30, "z": 2.55, "confidence": 0.91, "tracked": true },
+    "WristRight":    { "x": 0.34, "y": 0.10, "z": 2.58, "confidence": 0.84, "tracked": true },
+    "HandRight":     { "x": 0.36, "y": 0.03, "z": 2.60, "confidence": 0.61, "tracked": true },
+    "KneeRight":     { "x": 0.10, "y": -0.55, "z": 2.52, "confidence": 0.40, "tracked": false }
+  }
+}

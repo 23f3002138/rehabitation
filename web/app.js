@@ -1,0 +1,658 @@
+/* ================================================================
+   app.js — web shell for the Kinect Rehabilitation Suite.
+   Connects to the Python engine (SSE /stream + REST /api/*), renders
+   the skeleton, the sequential coordinate console, and hosts the games.
+   ================================================================ */
+
+const $ = (id) => document.getElementById(id);
+const api = {
+  get: (p) => fetch(p).then(r => r.json()),
+  post: (p, body) => fetch(p, { method: "POST", body: JSON.stringify(body || {}) }).then(r => r.json()),
+};
+
+let S = {};                 // latest engine packet
+let exercises = [];
+let sessionActive = false;
+let currentGame = null;
+
+/* ---------------- navigation ---------------- */
+document.querySelectorAll(".nav-btn").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    ["live", "games", "reports"].forEach(p =>
+      $("page-" + p).classList.toggle("hidden", p !== btn.dataset.page));
+    if (btn.dataset.page === "reports") loadSessions();
+  };
+});
+
+/* ---------------- SSE stream ---------------- */
+const BONES = [
+  ["SpineBase", "SpineMid"], ["SpineMid", "SpineShoulder"], ["SpineShoulder", "Neck"], ["Neck", "Head"],
+  ["SpineShoulder", "ShoulderLeft"], ["ShoulderLeft", "ElbowLeft"], ["ElbowLeft", "WristLeft"], ["WristLeft", "HandLeft"],
+  ["HandLeft", "HandTipLeft"], ["WristLeft", "ThumbLeft"],
+  ["SpineShoulder", "ShoulderRight"], ["ShoulderRight", "ElbowRight"], ["ElbowRight", "WristRight"], ["WristRight", "HandRight"],
+  ["HandRight", "HandTipRight"], ["WristRight", "ThumbRight"],
+  ["SpineBase", "HipLeft"], ["HipLeft", "KneeLeft"], ["KneeLeft", "AnkleLeft"], ["AnkleLeft", "FootLeft"],
+  ["SpineBase", "HipRight"], ["HipRight", "KneeRight"], ["KneeRight", "AnkleRight"], ["AnkleRight", "FootRight"],
+];
+
+function connectStream() {
+  const es = new EventSource("/stream");
+  es.onmessage = (e) => { S = JSON.parse(e.data); onPacket(); };
+  es.onerror = () => {
+    setStatus("disconnected", "err");
+    setTimeout(() => { es.close(); connectStream(); }, 1500);
+  };
+}
+
+function setStatus(text, kind) {
+  const el = $("sensor-status");
+  el.textContent = text;
+  el.className = "pill pill-" + (kind || "muted");
+}
+
+function onPacket() {
+  const st = (S.status || "").toLowerCase();
+  if (st.includes("tracking")) setStatus("tracking body", "ok");
+  else if (st.includes("no sensor") || st.includes("not loaded") ||
+           st.includes("no kinect") || st.includes("error"))
+    setStatus("no sensor", "err");
+  else if (st.includes("waiting") || st.includes("initial"))
+    setStatus("waiting for sensor", "warn");
+  else if (st.includes("no body")) setStatus("no body in frame", "warn");
+  else if (st.includes("simulator")) setStatus("simulator", "ok");
+  else if (st.includes("connected")) setStatus("connected", "ok");
+  else setStatus(S.status || "…", "muted");
+
+  drawSkeletonInto("skeleton-canvas", 60);
+  logCoordinates();
+  updateLiveMetrics();
+  handleEvents();
+}
+
+/* ---------------- live metrics (Live Tracking page) ---------------- */
+function updateLiveMetrics() {
+  if (!S.running) return;
+  $("m-reps").textContent = S.reps ?? 0;
+  $("m-angle").textContent = S.angle == null ? "--°" : S.angle.toFixed(1) + "°";
+  $("m-rom").textContent = (S.rom ?? 0).toFixed(0) + "°";
+  $("m-vel").textContent = (S.vel ?? 0).toFixed(0);
+  $("m-valid").textContent = S.valid ?? 0;
+  $("m-disc").textContent = S.discarded ?? 0;
+  $("live-feedback").textContent = S.feedback || "";
+  const w = $("live-warning");
+  if (S.warning) { w.textContent = S.warning; w.classList.remove("hidden"); }
+  else w.classList.add("hidden");
+}
+
+/* ---------------- skeleton canvas (shared: main view + mini inset) ---------------- */
+const canvasAnchors = {};
+
+function drawSkeletonInto(canvasId, pad) {
+  const c = $(canvasId);
+  if (!c || c.clientWidth === 0) return;
+  if (c.width !== c.clientWidth) { c.width = c.clientWidth; c.height = c.clientHeight; }
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  const J = S.joints || {};
+  const names = Object.keys(J);
+  if (!names.length) {
+    delete canvasAnchors[canvasId];
+    if (pad > 30) {
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "700 18px Segoe UI"; ctx.textAlign = "center";
+      ctx.fillText("No body detected — stand 2–3 m from the Kinect", c.width / 2, c.height / 2);
+    }
+    return;
+  }
+  // FIXED scale anchored on the spine — NOT a per-frame fit to joint extremes.
+  const VIEW_W = 1.6, VIEW_H = 2.2;          // metres shown horizontally / vertically
+  const sc = Math.min((c.width - pad * 2) / VIEW_W,
+                      (c.height - pad * 2) / VIEW_H);
+  // Centre on the torso with strict priority order and canvas-level anchor EMA smoothing.
+  const anchor = J.SpineBase || J.SpineMid || J.SpineShoulder || J.Neck || J[names[0]];
+  const raw_ax = anchor[0], raw_ay = anchor[1];
+  if (!canvasAnchors[canvasId]) {
+    canvasAnchors[canvasId] = [raw_ax, raw_ay];
+  } else {
+    canvasAnchors[canvasId][0] += 0.35 * (raw_ax - canvasAnchors[canvasId][0]);
+    canvasAnchors[canvasId][1] += 0.35 * (raw_ay - canvasAnchors[canvasId][1]);
+  }
+  const ax = canvasAnchors[canvasId][0], ay = canvasAnchors[canvasId][1];
+
+  const cx = c.width / 2, cyM = c.height / 2;
+  const px = (n) => {
+    const [x, y] = J[n];
+    return [cx + (x - ax) * sc, cyM - (y - ay) * sc];
+  };
+  ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = pad > 30 ? 4 : 2.5; ctx.lineCap = "round";
+  for (const [a, b] of BONES) {
+    if (J[a] && J[b]) {
+      const [x1, y1] = px(a), [x2, y2] = px(b);
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    }
+  }
+  for (const n of names) {
+    const [x, y] = px(n);
+    ctx.fillStyle = n === "Head" ? "#f472b6" : "#22c55e";
+    ctx.beginPath(); ctx.arc(x, y, (n === "Head" ? 14 : 6) * (pad > 30 ? 1 : 0.55), 0, 7); ctx.fill();
+  }
+}
+
+/* ---------------- sequential coordinates console ---------------- */
+let coordsPaused = false;
+let coordsBuffer = [];
+let coordsFrame = 0;      // client-side frame counter, resets on Clear
+let coordsT0 = null;      // time offset captured on first frame after Clear
+const COORD_ORDER = ["SpineBase","SpineMid","SpineShoulder","Neck","Head",
+  "ShoulderLeft","ElbowLeft","WristLeft","HandLeft","HandTipLeft","ThumbLeft",
+  "ShoulderRight","ElbowRight","WristRight","HandRight","HandTipRight","ThumbRight",
+  "HipLeft","KneeLeft","AnkleLeft","FootLeft",
+  "HipRight","KneeRight","AnkleRight","FootRight"];
+
+function logCoordinates() {
+  if (coordsPaused) return;
+  const J = S.joints || {};
+  if (!Object.keys(J).length) return;
+  const el = $("coords-log");
+  // Number frames from the last Clear (or page load) — start at #1, t=0.000s —
+  // and use CLIENT wall-clock elapsed time so it always increases, even on the
+  // Live Tracking page where no session is running (the server's session clock
+  // stays at 0 until a session starts).
+  if (coordsT0 == null) coordsT0 = performance.now();
+  coordsFrame += 1;
+  const relT = (performance.now() - coordsT0) / 1000;
+  let block = `── frame #${coordsFrame}  t=${relT.toFixed(3)}s ` + "─".repeat(20) + "\n";
+  for (const n of COORD_ORDER) {
+    if (J[n]) {
+      const [x, y, z] = J[n];
+      block += `${n.padEnd(14)} X=${fmt(x)}  Y=${fmt(y)}  Z=${fmt(z)}\n`;
+      coordsBuffer.push([coordsFrame, +relT.toFixed(3), n, x, y, z]);
+    }
+  }
+  const div = document.createElement("div");
+  const head = block.split("\n")[0];
+  div.innerHTML = `<span class="frame-head">${head}</span>\n` +
+                  block.split("\n").slice(1).join("\n");
+  el.appendChild(div);
+  while (el.childNodes.length > 40) el.removeChild(el.firstChild);
+  if (coordsBuffer.length > 150000) coordsBuffer.splice(0, 50000);
+  el.scrollTop = el.scrollHeight;
+}
+const fmt = (v) => (v >= 0 ? "+" : "") + v.toFixed(4);
+
+$("coords-pause").onclick = () => {
+  coordsPaused = !coordsPaused;
+  $("coords-pause").textContent = coordsPaused ? "Resume" : "Pause";
+};
+$("coords-clear").onclick = () => {
+  $("coords-log").innerHTML = ""; coordsBuffer = [];
+  coordsFrame = 0; coordsT0 = null;   // restart numbering + time from zero
+};
+$("coords-save").onclick = () => {
+  const rows = [["frame_seq","time_s","joint","x_m","y_m","z_m"], ...coordsBuffer];
+  const blob = new Blob([rows.map(r => r.join(",")).join("\n")], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "joint_coordinates.csv";
+  a.click();
+};
+
+/* ---------------- session controls (Live Tracking page) ---------------- */
+async function loadSetup() {
+  exercises = await api.get("/api/exercises");
+  $("exercise-select").innerHTML = exercises.map(e => `<option>${e.name}</option>`).join("");
+  $("exercise-select").onchange = () => {
+    const ex = exercises.find(e => e.name === $("exercise-select").value);
+    if (ex) $("target-input").value = ex.target;
+    $("side-select").disabled = ex && !ex.usesSide;
+  };
+  $("exercise-select").onchange();
+  await loadPatients();
+}
+async function loadPatients() {
+  const ps = await api.get("/api/patients");
+  $("patient-select").innerHTML =
+    ps.map(p => `<option value="${p.patient_id}">${p.last_name}, ${p.first_name}</option>`).join("") ||
+    `<option value="">— add a patient —</option>`;
+}
+$("add-patient-btn").onclick = async () => {
+  const name = prompt("Patient name (First Last):");
+  if (!name) return;
+  const [first, ...rest] = name.trim().split(/\s+/);
+  await api.post("/api/patients", { firstName: first, lastName: rest.join(" ") || "-" });
+  await loadPatients();
+};
+$("source-select").onchange = () =>
+  api.post("/api/source", { mode: $("source-select").value });
+
+/* ---------------- Dynamic Source Discovery ---------------- */
+async function syncActiveSources() {
+  try {
+    const res = await api.get("/api/sources");
+    if (!res || !res.sources) return;
+    const select = $("source-select");
+    const activeValues = res.sources.map(s => s.value);
+    const selectedVal = select.value;
+
+    const existingValues = Array.from(select.options).map(o => o.value);
+    if (JSON.stringify(existingValues) !== JSON.stringify(activeValues)) {
+      select.innerHTML = "";
+      res.sources.forEach(s => {
+        const opt = document.createElement("option");
+        opt.value = s.value;
+        opt.textContent = s.label;
+        if (s.value === selectedVal) opt.selected = true;
+        select.appendChild(opt);
+      });
+      // If previous selection disappeared because its terminal stopped, fall back gracefully
+      if (!activeValues.includes(selectedVal) && res.sources.length > 0) {
+        select.value = res.sources[0].value;
+        api.post("/api/source", { mode: select.value });
+      }
+    }
+  } catch (e) {
+    // Ignore fetch errors during polling
+  }
+}
+
+setInterval(syncActiveSources, 1500);
+syncActiveSources();
+
+$("session-btn").onclick = async () => {
+  if (!sessionActive) {
+    const r = await api.post("/api/session", {
+      action: "start",
+      exercise: $("exercise-select").value,
+      side: $("side-select").value,
+      target: parseFloat($("target-input").value),
+      patientId: parseInt($("patient-select").value) || null,
+    });
+    if (r.error) return alert(r.error);
+    sessionActive = true;
+    $("session-btn").textContent = "Stop & Save";
+    $("session-btn").classList.add("stop");
+  } else {
+    const sum = await api.post("/api/session", { action: "stop" });
+    sessionActive = false;
+    $("session-btn").textContent = "Start Session";
+    $("session-btn").classList.remove("stop");
+    if (!sum.error)
+      $("live-feedback").textContent =
+        `Saved: ${sum.reps_count} reps · ROM ${Number(sum.rom).toFixed(0)}° · ` +
+        `score ${sum.score} · reports/${sum.report_csv}`;
+  }
+};
+
+/* ================================================================
+   GAMES
+   ================================================================ */
+const fx = {
+  parts: [],
+  confetti(x, y, color) {
+    for (let i = 0; i < 26; i++)
+      this.parts.push({ x, y, vx: (Math.random() - .5) * 9, vy: -Math.random() * 8 - 2,
+                        c: color, life: 1 });
+  },
+  draw(ctx) {
+    this.parts = this.parts.filter(p => p.life > 0);
+    for (const p of this.parts) {
+      p.x += p.vx; p.y += p.vy; p.vy += 0.25; p.life -= 0.016;
+      ctx.globalAlpha = Math.max(0, p.life);
+      ctx.fillStyle = p.c;
+      ctx.fillRect(p.x, p.y, 7, 7);
+    }
+    ctx.globalAlpha = 1;
+  },
+};
+
+/* ---- sound (Web Audio synth — no asset files needed) ---- */
+const Sound = {
+  ctx: null, on: true,
+  ensure() { if (!this.ctx) this.ctx = new (window.AudioContext || window.webkitAudioContext)(); },
+  tone(freq, dur, type, gain) {
+    if (!this.on) return;
+    try {
+      this.ensure();
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = type || "sine"; o.frequency.value = freq;
+      g.gain.value = gain ?? 0.08;
+      o.connect(g); g.connect(this.ctx.destination);
+      const t0 = this.ctx.currentTime;
+      g.gain.setValueAtTime(g.gain.value, t0);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+      o.start(t0); o.stop(t0 + dur);
+    } catch (e) { /* audio not available - fail silently */ }
+  },
+  hit() { this.tone(880, 0.12, "triangle"); },
+  miss() { this.tone(180, 0.18, "sawtooth", 0.05); },
+  levelUp() { this.tone(660, 0.1); setTimeout(() => this.tone(880, 0.15), 90); setTimeout(() => this.tone(1100, 0.2), 180); },
+  countdown() { this.tone(520, 0.08); },
+  go() { this.tone(880, 0.25, "triangle"); },
+};
+
+/* ---- level / score progression ---- */
+const Level = { level: 1, score: 0 };
+function updateLevel(score) {
+  Level.score = score;
+  const newLevel = 1 + Math.floor(score / 80);
+  if (newLevel !== Level.level) {
+    const leveledUp = newLevel > Level.level;
+    Level.level = newLevel;
+    if (leveledUp) {
+      showBanner(`LEVEL ${Level.level}!`, false, "info");
+      Sound.levelUp();
+    }
+  }
+  Diff.level = Level.level;
+  const diffBase = { Easy: 0.75, Normal: 1.0, Hard: 1.35 }[$("difficulty-select").value] || 1.0;
+  Diff.mul = diffBase * (1 + (Level.level - 1) * 0.08);
+  $("hud-level").textContent = Level.level;
+  $("hud-score").textContent = Math.round(score);
+}
+
+let arcadeInst = null;
+let arcadeFilter = "All";
+
+function cardHTML(g) {
+  return `
+    <div class="game-card" data-id="${g.id}">
+      <div class="icon">${g.icon}</div>
+      <h3>${g.title}</h3>
+      <p>${g.desc}</p>
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:10px;">
+        <span class="tag">${g.tag}${g.exercise ? " · " + g.exercise.split("-")[0].trim() : ""}</span>
+        ${g.plane ? `<span class="tag plane-tag">${g.plane}</span>` : ""}
+      </div>
+    </div>`;
+}
+function buildGameCards() {
+  // 10 exercise games + any hand-pointer games (e.g. Balloon Popping)
+  const shown = GAMES.concat(typeof HAND_GAMES !== "undefined" ? HAND_GAMES : []);
+  $("game-cards").innerHTML = shown.map(cardHTML).join("");
+  $("game-cards").querySelectorAll(".game-card").forEach(card =>
+    card.onclick = () => openGame(shown.find(g => g.id === card.dataset.id)));
+  const hubCount = document.querySelector(".hub-title .hub-count");
+  if (hubCount) hubCount.textContent = shown.length;
+
+  /* ---- 50 Rehab Arcade games temporarily DISABLED (not deleted) ----
+     Focusing on the 10 clinical exercise games for now. The ARCADE_GAMES
+     array and all 8 engines still live in arcade.js untouched — re-enable
+     by removing this early return and un-hiding the arcade section below. */
+  const arcadeSection = document.getElementById("arcade-section");
+  if (arcadeSection) arcadeSection.style.display = "none";
+  return;
+  /* eslint-disable no-unreachable */
+  const cats = ["All", ...new Set(ARCADE_GAMES.map(g => g.tag))];
+  $("arcade-filters").innerHTML = cats.map(c =>
+    `<button class="filter-chip${c === arcadeFilter ? " active" : ""}" data-cat="${c}">${c}</button>`).join("");
+  $("arcade-filters").querySelectorAll(".filter-chip").forEach(ch =>
+    ch.onclick = () => { arcadeFilter = ch.dataset.cat; buildGameCards(); });
+  const list = ARCADE_GAMES.filter(g => arcadeFilter === "All" || g.tag === arcadeFilter);
+  $("arcade-cards").innerHTML = list.map(cardHTML).join("");
+  $("arcade-cards").querySelectorAll(".game-card").forEach(card =>
+    card.onclick = () => openGame(ARCADE_GAMES.find(g => g.id === card.dataset.id)));
+  /* eslint-enable no-unreachable */
+}
+
+let gameScore = 0;
+let countingDown = false;
+let sessionLenMode = "free";     // "free" | "180" (3 min countdown)
+let sessionStartT = 0;
+
+function openGame(game) {
+  currentGame = game;
+  arcadeInst = game.arcade ? game.make() : null;
+  if (!game.arcade) game.init();
+  $("game-hub").classList.add("hidden");
+  $("game-screen").classList.remove("hidden");
+  $("game-overlay").classList.add("hidden");
+  $("game-title").innerHTML =
+    `<h2>${game.icon} ${game.title}</h2><span>${game.exercise || game.tag + " · full-body tracking"}</span>`;
+  const ex = game.exercise ? exercises.find(e => e.name === game.exercise) : null;
+  $("game-side").parentElement.style.display = ex && ex.usesSide ? "" : "none";
+  $("hud-m1-label").textContent = game.arcade ? "HITS" : "REPS";
+  $("hud-m2-label").textContent = game.arcade ? "ACCURACY" : "ANGLE";
+  $("hud-m1").textContent = "0";
+  $("hud-m2").textContent = "--";
+  Level.level = 1; Level.score = 0;
+  $("hud-level").textContent = "1"; $("hud-score").textContent = "0";
+  gameScore = 0;
+  $("ctl-play").textContent = "▶";
+  $("game-feedback").textContent = "Press ▶ when you are in position.";
+}
+$("game-back").onclick = async () => {
+  if (sessionActive) await stopGameSession(false);
+  currentGame = null;
+  $("game-screen").classList.add("hidden");
+  $("game-hub").classList.remove("hidden");
+};
+
+/* ---- control bar: play/pause ---- */
+$("ctl-play").onclick = async () => {
+  if (!sessionActive && !countingDown) await startGameSession();
+  else if (sessionActive) await stopGameSession(true);
+};
+
+async function startGameSession() {
+  countingDown = true;
+  const overlay = $("countdown-overlay");
+  overlay.classList.remove("hidden");
+  for (const n of [3, 2, 1]) {
+    overlay.textContent = n; Sound.countdown();
+    await new Promise(r => setTimeout(r, 700));
+  }
+  overlay.textContent = "GO!"; Sound.go();
+  await new Promise(r => setTimeout(r, 350));
+  overlay.classList.add("hidden");
+  countingDown = false;
+
+  const isArcade = !!currentGame.arcade;
+  const ex = !isArcade && exercises.find(e => e.name === currentGame.exercise);
+  const r = await api.post("/api/session", {
+    action: "start",
+    exercise: isArcade ? "Free Movement" : currentGame.exercise,
+    side: $("game-side").value,
+    target: ex ? ex.target : undefined,
+    patientId: parseInt($("patient-select").value) || null,
+  });
+  if (r.error) return alert(r.error);
+  sessionActive = true;
+  sessionStartT = performance.now();
+  if (isArcade) arcadeInst = currentGame.make();
+  else currentGame.init();
+  gameScore = 0; Level.level = 1; Level.score = 0;
+  $("ctl-play").textContent = "⏸";
+}
+
+async function stopGameSession(showOverlay) {
+  const payload = { action: "stop", game: currentGame ? currentGame.title : "" };
+  if (currentGame && currentGame.arcade && arcadeInst)
+    payload.metrics = arcadeInst.metrics();
+  const sum = await api.post("/api/session", payload);
+  sessionActive = false;
+  $("ctl-play").textContent = "▶";
+  if (showOverlay && !sum.error) {
+    const gm = sum.game_metrics || {};
+    const mm = sum.motion_metrics || {};
+    let rows;
+    if (currentGame && currentGame.arcade) {
+      rows = `
+        <div>Score</div><div><b>${sum.score}</b></div>
+        <div>Level reached</div><div><b>${Level.level}</b></div>
+        <div>Hits</div><div><b>${gm.hits ?? 0}</b></div>
+        <div>Accuracy</div><div><b>${((gm.accuracy ?? 0) * 100).toFixed(0)}%</b></div>
+        <div>Avg reaction</div><div><b>${gm.avg_reaction_s ?? 0} s</b></div>
+        <div>Arm symmetry</div><div><b>${mm.arm_symmetry ?? "-"}</b></div>
+        <div>CoM sway (ML)</div><div><b>${mm.com_sway_ml_cm ?? "-"} cm</b></div>
+        <div>Hand path L / R</div><div><b>${mm.hand_path_left_m ?? 0} / ${mm.hand_path_right_m ?? 0} m</b></div>`;
+    } else {
+      rows = `
+        <div>Score</div><div><b>${sum.score}</b></div>
+        <div>Level reached</div><div><b>${Level.level}</b></div>
+        <div>Repetitions</div><div><b>${sum.reps_count}</b></div>
+        <div>Range of motion</div><div><b>${Number(sum.rom).toFixed(1)}°</b></div>
+        <div>Smoothness</div><div><b>${Number(sum.smoothness).toFixed(2)}</b></div>
+        <div>Discarded (wrong moves)</div><div><b>${sum.discarded_reps}</b></div>`;
+    }
+    rows += `<div>Report</div><div><b>reports/${sum.report_csv}</b></div>`;
+    $("overlay-stats").innerHTML = rows;
+    $("game-overlay").classList.remove("hidden");
+  }
+}
+$("overlay-close").onclick = () => $("game-overlay").classList.add("hidden");
+
+/* ---- control bar: sound / timer / difficulty / camera / fullscreen ---- */
+$("ctl-sound").onclick = () => {
+  Sound.on = !Sound.on;
+  $("ctl-sound").classList.toggle("active", Sound.on);
+  $("ctl-sound").textContent = Sound.on ? "🔊" : "🔇";
+};
+/* Timeline + session-length timer removed from the control bar — sessions now
+   run as free play (no fixed 3-minute countdown). sessionLenMode stays "free". */
+$("ctl-settings").onclick = () => $("settings-pop").classList.toggle("hidden");
+$("ctl-camera").onclick = () => {
+  const on = $("ctl-camera").classList.toggle("active");
+  $("camera-inset").classList.toggle("hidden", !on);
+};
+$("ctl-fullscreen").onclick = () => {
+  const el = $("game-stage-wrap");
+  if (!document.fullscreenElement) el.requestFullscreen?.();
+  else document.exitFullscreen?.();
+};
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#ctl-settings") && !e.target.closest("#settings-pop"))
+    $("settings-pop").classList.add("hidden");
+});
+
+/* ---- progress normalization (mirrors the engine's direction model) ---- */
+function progressOf(s) {
+  if (s.angle == null || !s.target) return 0;
+  const dir = s.direction;
+  if (dir === "decrease") {
+    const start = 175;
+    return Math.max(0, Math.min(1, (start - s.angle) / (start - s.target)));
+  }
+  if (dir === "bidirectional" || dir === "sweep")
+    return Math.max(-1, Math.min(1, s.angle / s.target));
+  return Math.max(0, Math.min(1, s.angle / s.target));
+}
+
+/* ---- banners on engine events ---- */
+let bannerTimer = null;
+function showBanner(text, bad, kind) {
+  const b = $("game-banner");
+  b.textContent = text;
+  b.className = "game-banner" + (bad ? " bad" : kind === "info" ? " info" : "");
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => b.classList.add("hidden"), 1400);
+  b.classList.remove("hidden");
+}
+function handleEvents() {
+  if (!S.events || !S.events.length) return;
+  for (const ev of S.events) {
+    if (ev.type === "rep") {
+      if (currentGame && !currentGame.arcade) {
+        currentGame.onRep(fx);
+        gameScore += ev.valid ? 10 : 4;
+        showBanner(ev.valid ? `REP ${ev.n} ✔` : `REP ${ev.n} (check form)`, !ev.valid);
+        (ev.valid ? Sound.hit() : Sound.miss());
+      }
+    } else if (ev.type === "discarded" && currentGame && !currentGame.arcade) {
+      showBanner("WRONG MOVEMENT — not counted!", true);
+      Sound.miss();
+    }
+  }
+}
+
+/* ---- main game render loop ---- */
+function gameLoop(t) {
+  requestAnimationFrame(gameLoop);
+  if (!currentGame || $("page-games").classList.contains("hidden")) return;
+  const c = $("game-canvas");
+  if (c.clientWidth === 0) return;
+  if (c.width !== GAME_W) { c.width = GAME_W; c.height = GAME_H; }
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, GAME_W, GAME_H);
+
+  // camera inset (mini live skeleton) + session status text
+  if (!$("camera-inset").classList.contains("hidden")) drawSkeletonInto("inset-canvas", 14);
+  const st = $("ctl-status");
+  if (st) {
+    if (sessionActive) {
+      const elapsed = (performance.now() - sessionStartT) / 1000;
+      st.textContent = "Recording · " + mmss(elapsed);
+    } else {
+      st.textContent = "Ready";
+    }
+  }
+
+  const tracked = !!(S.joints && Object.keys(S.joints).length);
+
+  if (currentGame.arcade && arcadeInst) {
+    const inp = bodyInput(S);
+    if (sessionActive && tracked) {
+      arcadeInst.update(ctx, S, fx, t, inp);
+    } else {
+      groundScene(ctx, "#93c5fd", "#bfdbfe", "#93c5fd");
+      label(ctx, tracked ? "Press ▶ to begin" : "Stand 2–3 m from the Kinect so your body is tracked",
+            GAME_W / 2, GAME_H / 2, 30, "#1e293b");
+    }
+    fx.draw(ctx);
+    const m = arcadeInst.m;
+    $("hud-m1").textContent = m.hits;
+    $("hud-m2").textContent = m.hits + m.misses > 0 ? Math.round(m.hits / (m.hits + m.misses) * 100) + "%" : "--";
+    updateLevel(arcadeInst.score || 0);
+    $("game-feedback").textContent = sessionActive
+      ? "Session recording — every joint is being logged."
+      : "Press ▶ when you are in position.";
+    $("game-feedback").style.color = "";
+    return;
+  }
+
+  if (!(sessionActive && tracked)) {
+    groundScene(ctx, "#93c5fd", "#bfdbfe", "#93c5fd");
+    label(ctx, tracked ? "Press ▶ to begin" : "Stand 2–3 m from the Kinect so your body is tracked",
+          GAME_W / 2, GAME_H / 2, 30, "#1e293b");
+    fx.draw(ctx);
+    return;
+  }
+
+  const s = {
+    ...S,
+    p: progressOf(S),
+    target: S.target || (exercises.find(e => e.name === currentGame.exercise) || {}).target || 90,
+  };
+  currentGame.draw(ctx, s, fx, t);
+  fx.draw(ctx);
+
+  $("hud-m1").textContent = S.reps ?? 0;
+  $("hud-m2").textContent = S.angle == null ? "--" : S.angle.toFixed(0) + "°";
+  updateLevel(gameScore);
+  $("game-feedback").textContent =
+    S.warning ? "⚠ " + S.warning : (S.feedback || "");
+  $("game-feedback").style.color = S.warning ? "#dc2626" : "";
+}
+requestAnimationFrame(gameLoop);
+
+function mmss(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  return String(Math.floor(sec / 60)).padStart(2, "0") + ":" + String(sec % 60).padStart(2, "0");
+}
+
+/* ---------------- reports ---------------- */
+async function loadSessions() {
+  const rows = await api.get("/api/sessions");
+  $("sessions-table").querySelector("tbody").innerHTML = rows.map(s => `
+    <tr>
+      <td>${s.date_time}</td><td>${s.patient || ""}</td><td>${s.exercise_name}</td>
+      <td>${s.reps_count}</td><td>${s.rom != null ? Number(s.rom).toFixed(0) : "-"}</td>
+      <td>${Number(s.success_rate).toFixed(0)}%</td><td>${s.notes || ""}</td>
+    </tr>`).join("") || `<tr><td colspan="7" style="color:#94a3b8">No sessions yet.</td></tr>`;
+}
+
+/* ---------------- boot ---------------- */
+buildGameCards();
+loadSetup();
+connectStream();
