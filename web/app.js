@@ -202,6 +202,9 @@ $("coords-save").onclick = () => {
 /* ---------------- session controls (Live Tracking page) ---------------- */
 async function loadSetup() {
   exercises = await api.get("/api/exercises");
+  // The cards are built at boot before this resolves, so rebuild them now that
+  // we know which exercises this server build actually supports.
+  buildGameCards();
   $("exercise-select").innerHTML = exercises.map(e => `<option>${e.name}</option>`).join("");
   $("exercise-select").onchange = () => {
     const ex = exercises.find(e => e.name === $("exercise-select").value);
@@ -269,7 +272,17 @@ $("session-btn").onclick = async () => {
       target: parseFloat($("target-input").value),
       patientId: parseInt($("patient-select").value) || null,
     });
-    if (r.error) return alert(r.error);
+    if (r.error) {
+      // Same reasoning as refuseToStart(): report in-app, never a modal alert.
+      const fb = $("live-feedback");
+      fb.textContent = "⚠ " + r.error +
+        (/Unknown exercise/i.test(r.error)
+          ? " — the server is running older Python than this page. Restart it and reload."
+          : "");
+      fb.style.color = "#dc2626";
+      return;
+    }
+    $("live-feedback").style.color = "";
     sessionActive = true;
     $("session-btn").textContent = "Stop & Save";
     $("session-btn").classList.add("stop");
@@ -346,54 +359,42 @@ function updateLevel(score) {
     }
   }
   Diff.level = Level.level;
-  const diffBase = { Easy: 0.75, Normal: 1.0, Hard: 1.35 }[$("difficulty-select").value] || 1.0;
+  const diffName = $("difficulty-select") ? $("difficulty-select").value : "Medium";
+  const diffBase = { Slow: 0.70, Medium: 1.0, Hard: 1.15 }[diffName] || 1.0;
   Diff.mul = diffBase * (1 + (Level.level - 1) * 0.08);
-  $("hud-level").textContent = Level.level;
+  // Push the selected band into the gameplay difficulty model so Slow/Medium/
+  // Hard actually change speeds, spawn rates, hit tolerance and enemy HP —
+  // not just the prescribed ROM target on the server.
+  GameDiff.sync(diffName, Level.level);
+  $("hud-level").textContent = diffName;
   $("hud-score").textContent = Math.round(score);
 }
 
-let arcadeInst = null;
-let arcadeFilter = "All";
-
 function cardHTML(g) {
+  // Only judge support once the catalog has actually arrived, so cards aren't
+  // briefly flagged while /api/exercises is still in flight.
+  const unsupported = exercises.length && !exercises.some(e => e.name === g.exercise);
   return `
-    <div class="game-card" data-id="${g.id}">
+    <div class="game-card${unsupported ? " unsupported" : ""}" data-id="${g.id}"
+         ${unsupported ? 'title="Server is running older Python than this page — restart it."' : ""}>
       <div class="icon">${g.icon}</div>
       <h3>${g.title}</h3>
       <p>${g.desc}</p>
       <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:10px;">
         <span class="tag">${g.tag}${g.exercise ? " · " + g.exercise.split("-")[0].trim() : ""}</span>
         ${g.plane ? `<span class="tag plane-tag">${g.plane}</span>` : ""}
+        ${unsupported ? `<span class="tag tag-warn">⚠ restart server</span>` : ""}
       </div>
     </div>`;
 }
 function buildGameCards() {
-  // 10 exercise games + any hand-pointer games (e.g. Balloon Popping)
+  // 10 exercise games + any hand-pointer games
   const shown = GAMES.concat(typeof HAND_GAMES !== "undefined" ? HAND_GAMES : []);
   $("game-cards").innerHTML = shown.map(cardHTML).join("");
   $("game-cards").querySelectorAll(".game-card").forEach(card =>
     card.onclick = () => openGame(shown.find(g => g.id === card.dataset.id)));
   const hubCount = document.querySelector(".hub-title .hub-count");
   if (hubCount) hubCount.textContent = shown.length;
-
-  /* ---- 50 Rehab Arcade games temporarily DISABLED (not deleted) ----
-     Focusing on the 10 clinical exercise games for now. The ARCADE_GAMES
-     array and all 8 engines still live in arcade.js untouched — re-enable
-     by removing this early return and un-hiding the arcade section below. */
-  const arcadeSection = document.getElementById("arcade-section");
-  if (arcadeSection) arcadeSection.style.display = "none";
-  return;
-  /* eslint-disable no-unreachable */
-  const cats = ["All", ...new Set(ARCADE_GAMES.map(g => g.tag))];
-  $("arcade-filters").innerHTML = cats.map(c =>
-    `<button class="filter-chip${c === arcadeFilter ? " active" : ""}" data-cat="${c}">${c}</button>`).join("");
-  $("arcade-filters").querySelectorAll(".filter-chip").forEach(ch =>
-    ch.onclick = () => { arcadeFilter = ch.dataset.cat; buildGameCards(); });
-  const list = ARCADE_GAMES.filter(g => arcadeFilter === "All" || g.tag === arcadeFilter);
-  $("arcade-cards").innerHTML = list.map(cardHTML).join("");
-  $("arcade-cards").querySelectorAll(".game-card").forEach(card =>
-    card.onclick = () => openGame(ARCADE_GAMES.find(g => g.id === card.dataset.id)));
-  /* eslint-enable no-unreachable */
 }
 
 let gameScore = 0;
@@ -403,7 +404,9 @@ let sessionStartT = 0;
 
 function openGame(game) {
   currentGame = game;
-  arcadeInst = game.arcade ? game.make() : null;
+  // Sync difficulty BEFORE init() so the game builds its first targets at the
+  // right size/count/speed rather than at defaults for one frame.
+  GameDiff.sync($("difficulty-select") ? $("difficulty-select").value : "Medium", 1);
   if (!game.arcade) game.init();
   $("game-hub").classList.add("hidden");
   $("game-screen").classList.remove("hidden");
@@ -412,15 +415,18 @@ function openGame(game) {
     `<h2>${game.icon} ${game.title}</h2><span>${game.exercise || game.tag + " · full-body tracking"}</span>`;
   const ex = game.exercise ? exercises.find(e => e.name === game.exercise) : null;
   $("game-side").parentElement.style.display = ex && ex.usesSide ? "" : "none";
-  $("hud-m1-label").textContent = game.arcade ? "HITS" : "REPS";
-  $("hud-m2-label").textContent = game.arcade ? "ACCURACY" : "ANGLE";
+  $("hud-m1-label").textContent = "REPS";
+  $("hud-m2-label").textContent = "ANGLE";
   $("hud-m1").textContent = "0";
   $("hud-m2").textContent = "--";
   Level.level = 1; Level.score = 0;
-  $("hud-level").textContent = "1"; $("hud-score").textContent = "0";
+  $("hud-level").textContent = $("difficulty-select") ? $("difficulty-select").value : "Medium";
+  $("hud-score").textContent = "0";
   gameScore = 0;
   $("ctl-play").textContent = "▶";
-  $("game-feedback").textContent = "Press ▶ when you are in position.";
+  const blocked = gameBlockedReason(game);
+  $("game-feedback").textContent = blocked ? "⚠ " + blocked : "Press ▶ when you are in position.";
+  $("game-feedback").style.color = blocked ? "#dc2626" : "";
 }
 $("game-back").onclick = async () => {
   if (sessionActive) await stopGameSession(false);
@@ -435,7 +441,39 @@ $("ctl-play").onclick = async () => {
   else if (sessionActive) await stopGameSession(true);
 };
 
+/** Human-readable, actionable reason this game can't start — or null if it can. */
+function gameBlockedReason(game) {
+  if (!game) return null;
+  if (!exercises || !exercises.length)
+    return "Not connected to the engine. Is the server running?";
+  if (!exercises.some(e => e.name === game.exercise))
+    return `This server build doesn't know the exercise "${game.exercise}". ` +
+           `It's running older Python than the page you're viewing — ` +
+           `restart the server (python src/game_server.py) and reload.`;
+  return null;
+}
+
+function refuseToStart(reason) {
+  // Never use alert(): it blocks the render loop and looks like a browser
+  // crash on a clinic touchscreen. Surface it in-app instead.
+  showBanner("CAN'T START", true);
+  const fb = $("game-feedback");
+  fb.textContent = "⚠ " + reason;
+  fb.style.color = "#dc2626";
+  $("ctl-play").textContent = "▶";
+  $("countdown-overlay").classList.add("hidden");
+  countingDown = false;
+  sessionActive = false;
+  Sound.miss();
+}
+
 async function startGameSession() {
+  // Fail BEFORE the countdown. Previously the 3-2-1-GO played first and the
+  // error only appeared afterwards, so a failed session looked like a
+  // successful start.
+  const blocked = gameBlockedReason(currentGame);
+  if (blocked) return refuseToStart(blocked);
+
   countingDown = true;
   const overlay = $("countdown-overlay");
   overlay.classList.remove("hidden");
@@ -448,18 +486,20 @@ async function startGameSession() {
   overlay.classList.add("hidden");
   countingDown = false;
 
-  const isArcade = !!currentGame.arcade;
-  const ex = !isArcade && exercises.find(e => e.name === currentGame.exercise);
+  const ex = exercises.find(e => e.name === currentGame.exercise);
+  const diffVal = ($("difficulty-select") ? $("difficulty-select").value : "Medium").toLowerCase();
   const r = await api.post("/api/session", {
     action: "start",
-    exercise: isArcade ? "Free Movement" : currentGame.exercise,
+    exercise: currentGame.exercise,
     side: $("game-side").value,
+    difficulty: diffVal,
     target: ex ? ex.target : undefined,
     patientId: parseInt($("patient-select").value) || null,
   });
-  if (r.error) return alert(r.error);
+  if (r.error) return refuseToStart(r.error);
   sessionActive = true;
   sessionStartT = performance.now();
+  GameDiff.sync(diffVal.charAt(0).toUpperCase() + diffVal.slice(1), 1);
   if (isArcade) arcadeInst = currentGame.make();
   else currentGame.init();
   gameScore = 0; Level.level = 1; Level.score = 0;
@@ -496,7 +536,16 @@ async function stopGameSession(showOverlay) {
         <div>Smoothness</div><div><b>${Number(sum.smoothness).toFixed(2)}</b></div>
         <div>Discarded (wrong moves)</div><div><b>${sum.discarded_reps}</b></div>`;
     }
-    rows += `<div>Report</div><div><b>reports/${sum.report_csv}</b></div>`;
+    // Offer the clinical report immediately — the therapist is most likely to
+    // want it right after the set, not later from the history table.
+    if (sum.session_report_html) {
+      const csv = sum.exercise_csv;
+      rows += `<div>Clinical report</div><div>
+        <a class="rep-link" href="/reports/${sum.session_report_html}" target="_blank" rel="noopener">📄 Open report</a>
+        ${csv ? `<a class="rep-link ghost" href="/reports/${csv}">⬇ Data</a>` : ""}
+      </div>`;
+    }
+    rows += `<div>Files</div><div><b>reports/${sum.report_csv}</b></div>`;
     $("overlay-stats").innerHTML = rows;
     $("game-overlay").classList.remove("hidden");
   }
@@ -626,6 +675,9 @@ function gameLoop(t) {
   };
   currentGame.draw(ctx, s, fx, t);
   fx.draw(ctx);
+  // One difficulty badge for every game, drawn centrally so each game doesn't
+  // have to remember to add it.
+  GameDiff.badge(ctx);
 
   $("hud-m1").textContent = S.reps ?? 0;
   $("hud-m2").textContent = S.angle == null ? "--" : S.angle.toFixed(0) + "°";
@@ -642,17 +694,93 @@ function mmss(sec) {
 }
 
 /* ---------------- reports ---------------- */
+/** Pull "Report: report_xxx.html" back out of the session notes. */
+function reportFromNotes(notes) {
+  const m = /Report:\s*(report_[\w-]+\.html)/.exec(notes || "");
+  return m ? m[1] : null;
+}
+
 async function loadSessions() {
   const rows = await api.get("/api/sessions");
-  $("sessions-table").querySelector("tbody").innerHTML = rows.map(s => `
+  $("sessions-table").querySelector("tbody").innerHTML = rows.map(s => {
+    const rep = reportFromNotes(s.notes);
+    const csv = rep ? rep.replace(/^report_/, "exercise_").replace(/\.html$/, ".csv") : null;
+    // Strip the machine-readable report token out of the human notes column.
+    const notes = (s.notes || "").replace(/\s*\|\s*Report:\s*report_[\w-]+\.html/, "");
+    return `
     <tr>
       <td>${s.date_time}</td><td>${s.patient || ""}</td><td>${s.exercise_name}</td>
       <td>${s.reps_count}</td><td>${s.rom != null ? Number(s.rom).toFixed(0) : "-"}</td>
-      <td>${Number(s.success_rate).toFixed(0)}%</td><td>${s.notes || ""}</td>
-    </tr>`).join("") || `<tr><td colspan="7" style="color:#94a3b8">No sessions yet.</td></tr>`;
+      <td>${Number(s.success_rate).toFixed(0)}%</td>
+      <td>${rep
+        ? `<a class="rep-link" href="/reports/${rep}" target="_blank" rel="noopener">📄 Report</a>
+           <a class="rep-link ghost" href="/reports/${csv}">⬇ Data</a>`
+        : `<span style="color:#94a3b8">—</span>`}</td>
+      <td>${notes}</td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="8" style="color:#94a3b8">No sessions yet.</td></tr>`;
+
+  loadReportFiles();
+}
+
+/** Every report on disk, so older or unlinked ones are still reachable. */
+async function loadReportFiles() {
+  const host = $("report-files");
+  if (!host) return;
+  try {
+    const files = await api.get("/api/session-reports");
+    if (!files.length) {
+      host.innerHTML = `<p style="color:#94a3b8;margin:0">
+        No reports yet — finish a session and one is generated automatically.</p>`;
+      return;
+    }
+    host.innerHTML = files.map(f => {
+      const s = f.stamp;                       // YYYYMMDD_HHMMSS
+      const when = `${s.slice(0,4)}-${s.slice(4,6)}-${s.slice(6,8)} ` +
+                   `${s.slice(9,11)}:${s.slice(11,13)}`;
+      return `<div class="report-row">
+        <span class="when">${when}</span>
+        <a class="rep-link" href="/reports/${f.html}" target="_blank" rel="noopener">📄 Report</a>
+        ${f.csv ? `<a class="rep-link ghost" href="/reports/${f.csv}">⬇ Data (CSV)</a>` : ""}
+      </div>`;
+    }).join("");
+  } catch (e) {
+    host.innerHTML = `<p style="color:#94a3b8;margin:0">
+      Could not list reports — is the server running the current build?</p>`;
+  }
+}
+
+/* ---------------- stale-server detection ----------------
+   Python never re-reads an edited module, but the browser DOES pick up edited
+   JS on reload — so the page can silently race ahead of the engine. The server
+   fingerprints its own source at import and tells us if the files on disk have
+   changed since. Poll it so an edit made while the app is open is caught. */
+function showStaleBanner(info) {
+  let el = $("stale-banner");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "stale-banner";
+    document.body.appendChild(el);
+  }
+  const files = (info.changed_files || []).join(", ");
+  el.innerHTML =
+    `<b>⚠ The server is running older code than these files.</b>
+     Changed on disk since it started: <code>${files || "(source files)"}</code>.
+     Stop it and run <code>python src/game_server.py</code> again, then reload.
+     <button onclick="this.parentElement.remove()">Dismiss</button>`;
+}
+
+async function checkServerVersion() {
+  try {
+    const v = await api.get("/api/version");
+    if (v && v.stale) showStaleBanner(v);
+    else { const b = $("stale-banner"); if (b) b.remove(); }
+  } catch (e) { /* server down — the stream indicator already covers that */ }
 }
 
 /* ---------------- boot ---------------- */
 buildGameCards();
 loadSetup();
 connectStream();
+checkServerVersion();
+setInterval(checkServerVersion, 10000);

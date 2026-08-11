@@ -150,6 +150,51 @@ select, input {
 .game-card .tag.plane-tag {
   color: #0284c7; background: rgba(56,189,248,.14);
 }
+/* Game whose exercise this server build doesn't know — almost always a stale
+   Python process still holding the old EXERCISES dict in memory. */
+.game-card.unsupported { opacity: .62; border-color: #f59e0b; }
+.game-card.unsupported:hover { border-color: #d97706; }
+.game-card .tag.tag-warn {
+  color: #b45309; background: rgba(245,158,11,.16);
+}
+
+/* ---------- per-session clinical report links (Reports tab) ---------- */
+.rep-link {
+  display: inline-block; font-size: 12px; font-weight: 700; text-decoration: none;
+  color: #fff; background: #2563eb; padding: 4px 10px; border-radius: 6px;
+  margin-right: 6px; white-space: nowrap;
+}
+.rep-link:hover { background: #1d4ed8; }
+.rep-link.ghost { color: #334155; background: #e2e8f0; }
+.rep-link.ghost:hover { background: #cbd5e1; }
+
+/* ---------- generated report list ---------- */
+.report-files { display: flex; flex-direction: column; gap: 6px; max-height: 340px; overflow: auto; }
+.report-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+  border: 1px solid var(--border, #e2e8f0); border-radius: 8px; background: #fff;
+}
+.report-row .when {
+  font-variant-numeric: tabular-nums; font-size: 13px; color: #475569;
+  min-width: 150px; font-weight: 600;
+}
+
+/* ---------- stale-server banner ---------- */
+#stale-banner {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 9999;
+  background: #7c2d12; color: #ffedd5; padding: 12px 18px;
+  font-size: 13px; line-height: 1.5;
+  box-shadow: 0 -4px 18px rgba(0,0,0,.35);
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+#stale-banner code {
+  background: rgba(0,0,0,.28); padding: 2px 7px; border-radius: 4px;
+  font-family: Consolas, monospace;
+}
+#stale-banner button {
+  margin-left: auto; background: #ffedd5; color: #7c2d12; border: 0;
+  font-weight: 700; padding: 6px 14px; border-radius: 6px; cursor: pointer;
+}
 
 /* ---------- game screen (dark immersive viewport, white chrome around it) ---------- */
 #game-screen { display: flex; flex-direction: column; gap: 12px; flex: 1; }

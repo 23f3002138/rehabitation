@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Rehab Games · Phaser</title>
+<link rel="stylesheet" href="app.css">
+<style>
+  :root{ --bg:#0b1220; --panel:#111a2e; --ink:#e8eefc; --muted:#93a1c0;
+         --accent:#4f7cff; --good:#28c76f; --bad:#ff5b6e; --warn:#ffb84d; }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:"Segoe UI",system-ui,sans-serif}
+  a{color:var(--accent);text-decoration:none}
+  .pg-header{display:flex;align-items:center;gap:18px;padding:14px 22px;background:var(--panel);
+             border-bottom:1px solid #1e2b48}
+  .pg-header h1{font-size:19px;margin:0;font-weight:800;letter-spacing:.3px}
+  .pg-header .spacer{flex:1}
+  .pill{background:#16223c;color:var(--muted)}
+  .pill.on{background:rgba(40,199,111,.15);color:var(--good)}
+  .pill.off{background:rgba(255,91,110,.15);color:var(--bad)}
+  select,button{font-family:inherit}
+  .wrap{max-width:1180px;margin:0 auto;padding:22px}
+
+  /* ---- menu ---- */
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+  @media(max-width:900px){.cards{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid #1e2b48;border-radius:16px;padding:18px;
+        display:flex;flex-direction:column;gap:12px}
+  .card .emoji{font-size:52px;line-height:1}
+  .card h3{margin:0;font-size:18px}
+  .card p{margin:0;color:var(--muted);font-size:13px;min-height:34px}
+  .card .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .card label{font-size:12px;color:var(--muted);display:block;margin-bottom:4px}
+  .seg{display:inline-flex;background:#0e1830;border:1px solid #23335a;border-radius:10px;overflow:hidden}
+  .seg button{background:transparent;color:var(--muted);border:0;padding:7px 12px;cursor:pointer;font-weight:700;font-size:13px}
+  .seg button.sel{background:var(--accent);color:#fff}
+  .lvl{width:100%}
+  .btn{border:0;border-radius:11px;padding:11px 14px;font-weight:800;cursor:pointer;font-size:14px}
+  .btn-primary{background:var(--accent);color:#fff}
+  .btn-ghost{background:#16223c;color:var(--ink)}
+  .topsel{display:flex;gap:10px;align-items:center}
+  .topsel select{background:#0e1830;color:var(--ink);border:1px solid #23335a;border-radius:9px;padding:7px 10px}
+
+  /* ---- stage ---- */
+  #stage-wrap{display:none}
+  .stage-top{display:flex;align-items:center;gap:14px;margin-bottom:12px;flex-wrap:wrap}
+  .hud{display:flex;gap:10px;flex-wrap:wrap}
+  .stat{background:var(--panel);border:1px solid #1e2b48;border-radius:12px;padding:8px 14px;min-width:78px;text-align:center}
+  .stat .k{font-size:11px;color:var(--muted);letter-spacing:.4px}
+  .stat .v{font-size:22px;font-weight:800}
+  #game-holder{position:relative;border-radius:16px;overflow:hidden;background:#0a1020;border:1px solid #1e2b48}
+  #feedback{position:absolute;left:50%;top:16px;transform:translateX(-50%);z-index:5;
+            padding:8px 16px;border-radius:999px;font-weight:800;font-size:15px;display:none}
+  #feedback.good{background:rgba(40,199,111,.9)} #feedback.bad{background:rgba(255,91,110,.92)}
+  #feedback.info{background:rgba(79,124,255,.92)}
+</style>
+</head>
+<body>
+  <header class="pg-header">
+    <h1>🎮 Rehab Games</h1>
+    <span id="sensor-pill" class="pill">sensor: …</span>
+    <div class="spacer"></div>
+    <div class="topsel">
+      <label style="color:var(--muted);font-size:13px">Patient</label>
+      <select id="patient"></select>
+    </div>
+    <a href="/" class="btn btn-ghost">← Main app</a>
+  </header>
+
+  <!-- MENU -->
+  <section id="menu-wrap" class="wrap">
+    <div class="cards" id="cards"></div>
+  </section>
+
+  <!-- STAGE -->
+  <section id="stage-wrap" class="wrap">
+    <div class="stage-top">
+      <button class="btn btn-ghost" id="back-btn">← Games</button>
+      <div class="hud">
+        <div class="stat"><div class="k">GAME</div><div class="v" id="hud-name" style="font-size:15px">—</div></div>
+        <div class="stat"><div class="k">SIDE</div><div class="v" id="hud-side" style="font-size:15px">—</div></div>
+        <div class="stat"><div class="k">LEVEL</div><div class="v" id="hud-level">1</div></div>
+        <div class="stat"><div class="k">REPS</div><div class="v" id="hud-reps">0</div></div>
+        <div class="stat"><div class="k">SCORE</div><div class="v" id="hud-score">0</div></div>
+        <div class="stat"><div class="k">ANGLE</div><div class="v" id="hud-angle">–</div></div>
+        <div class="stat"><div class="k">TARGET</div><div class="v" id="hud-target">–</div></div>
+      </div>
+      <div class="spacer"></div>
+      <button class="btn btn-primary" id="finish-btn">Finish &amp; Save</button>
+    </div>
+    <div id="game-holder">
+      <div id="feedback"></div>
+    </div>
+  </section>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/phaser/3.80.1/phaser.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="play.js"></script>
+</body>
+</html>

@@ -6,12 +6,17 @@
 *.db
 *.sqlite
 *.sqlite3
+*.db-journal
 rehab_system.db
 test_rehab_system.db
 
 # Generated reports & patient session logs
 session_logs/
 reports/
+*.log
+
+# Fuse hidden temp files
+.fuse_hidden*
 
 # Ignored Documentation Files
 rehax/README.md

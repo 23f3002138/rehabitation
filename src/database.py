@@ -47,7 +47,9 @@ class RehabDatabase:
             # Extended kinematics columns (added for the 10-exercise system)
             for col, sql_type in [("rom", "REAL"), ("peak_velocity", "REAL"),
                                   ("peak_acceleration", "REAL"), ("smoothness", "REAL"),
-                                  ("compensated_reps", "INTEGER")]:
+                                  ("compensated_reps", "INTEGER"),
+                                  ("difficulty", "TEXT"), ("side", "TEXT"),
+                                  ("target_angle", "REAL")]:
                 try:
                     cursor.execute(f"ALTER TABLE sessions ADD COLUMN {col} {sql_type}")
                 except sqlite3.OperationalError:
@@ -116,7 +118,8 @@ class RehabDatabase:
 
     # --- Session Tracking ---
     def save_session(self, patient_id, exercise_name, reps_count, max_angle, min_angle, avg_duration, success_rate, notes="", raw_angles=None,
-                     rom=None, peak_velocity=None, peak_acceleration=None, smoothness=None, compensated_reps=None):
+                     rom=None, peak_velocity=None, peak_acceleration=None, smoothness=None, compensated_reps=None,
+                     difficulty=None, side=None, target_angle=None):
         """Saves a rehabilitation session and its raw data points if provided."""
         date_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if rom is None:
@@ -125,10 +128,12 @@ class RehabDatabase:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO sessions (patient_id, exercise_name, date_time, reps_count, max_angle, min_angle, avg_duration, success_rate, notes,
-                                      rom, peak_velocity, peak_acceleration, smoothness, compensated_reps)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      rom, peak_velocity, peak_acceleration, smoothness, compensated_reps,
+                                      difficulty, side, target_angle)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (patient_id, exercise_name, date_time, reps_count, max_angle, min_angle, avg_duration, success_rate, notes,
-                  rom, peak_velocity, peak_acceleration, smoothness, compensated_reps))
+                  rom, peak_velocity, peak_acceleration, smoothness, compensated_reps,
+                  difficulty, side, target_angle))
             session_id = cursor.lastrowid
             
             # Save raw angles for trajectory plotting if provided

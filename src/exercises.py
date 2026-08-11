@@ -247,6 +247,33 @@ def movement_smoothness(angles, times):
     return 1.0 / (1.0 + dj / 1e6)
 
 
+def compute_hand_grasp(joints, side="Right"):
+    """Measures distance (meters) between HandTip/Thumb and Hand/Wrist joints.
+    Returns dict { 'closed': bool, 'distance': float, 'state': 'closed' | 'open' }."""
+    if side == "Left":
+        hand, tip, thumb = 7, 21, 22
+    else:
+        hand, tip, thumb = 11, 23, 24
+
+    if hand not in joints:
+        return {"closed": False, "distance": 0.20, "state": "open"}
+
+    ref_joint = tip if tip in joints else (thumb if thumb in joints else None)
+    if ref_joint is None:
+        return {"closed": False, "distance": 0.20, "state": "open"}
+
+    hp = np.asarray(joints[hand], dtype=float)
+    tp = np.asarray(joints[ref_joint], dtype=float)
+    dist = float(np.linalg.norm(tp - hp))
+
+    closed = dist < 0.10
+    return {
+        "closed": closed,
+        "distance": round(dist, 4),
+        "state": "closed" if closed else "open"
+    }
+
+
 # ---------------------------------------------------------------------------
 # Per-exercise angle functions
 # joints: dict {joint_id: (x, y, z), HEAD_QUAT: (w,x,y,z)}
@@ -254,6 +281,15 @@ def movement_smoothness(angles, times):
 # Each returns angle in degrees, or None if required joints are missing.
 # ---------------------------------------------------------------------------
 def _side_ids(side):
+    """Joint ids for one body side.
+
+    NOTE: "Both" resolves to Right here on purpose — it is the single-side
+    fallback for callers that need *a* limb. Anything that must genuinely
+    assess both sides has to go through compute_angle_bilateral() instead,
+    which measures each side separately. Silently returning Right for "Both"
+    was previously the whole bug: the UI said bilateral, the engine measured
+    one arm.
+    """
     if side == "Left":
         return dict(shoulder=SHOULDER_LEFT, elbow=ELBOW_LEFT, wrist=WRIST_LEFT,
                     hip=HIP_LEFT, knee=KNEE_LEFT, ankle=ANKLE_LEFT)
@@ -350,6 +386,118 @@ def _neck_quat_angle(joints, calib, component):
     return {"yaw": yaw, "pitch": pitch, "roll": roll}[component]
 
 
+def angle_trunk_flexion(joints, side=None, calib=None):
+    """Trunk Flexion (Sit-Up). Sagittal-plane tilt of the torso segment
+    (SpineBase -> SpineShoulder) away from its neutral upright direction.
+    Positive = flexion (curling forward, toward the sensor).
+
+    NOTE: this must NOT be measured against body_frame()'s y_hat. That axis is
+    itself defined as the normalized SpineBase->SpineShoulder vector, so
+    projecting the spine against it is a tautology that returns 0.0 for every
+    pose no matter how far the patient folds. The reference is instead the
+    calibrated neutral spine (captured during the 'get in position' window),
+    falling back to world vertical, and the projection normal is the patient's
+    lateral axis so only sagittal motion is scored.
+    """
+    if any(j not in joints for j in (SPINE_BASE, SPINE_SHOULDER)):
+        return None
+    spine = _v(joints[SPINE_SHOULDER]) - _v(joints[SPINE_BASE])
+    if np.linalg.norm(spine) < 1e-9:
+        return None
+
+    # Lateral axis (patient's right): shoulder line, pelvis line, or world x.
+    if SHOULDER_LEFT in joints and SHOULDER_RIGHT in joints:
+        lateral = _v(joints[SHOULDER_RIGHT]) - _v(joints[SHOULDER_LEFT])
+    elif HIP_LEFT in joints and HIP_RIGHT in joints:
+        lateral = _v(joints[HIP_RIGHT]) - _v(joints[HIP_LEFT])
+    else:
+        lateral = np.array([1.0, 0.0, 0.0])
+    nl = np.linalg.norm(lateral)
+    if nl < 1e-9:
+        lateral = np.array([1.0, 0.0, 0.0])
+        nl = 1.0
+    normal = lateral / nl
+
+    # Neutral reference: the patient's own upright spine if we calibrated it.
+    ref = None
+    if calib is not None and "spine" in calib:
+        ref = _v(calib["spine"])
+        if np.linalg.norm(ref) < 1e-9:
+            ref = None
+    if ref is None:
+        ref = np.array([0.0, 1.0, 0.0])
+
+    # Negated so folding FORWARD (toward the sensor, -z) reads positive.
+    return -signed_projected_angle(spine, ref, normal)
+
+
+def angle_sit_to_stand(joints, side="Right", calib=None):
+    """Sit-to-Stand (chair rise). Knee extension angle at the vertex knee.
+
+    Seated with the feet flat the knee sits near 90 deg; standing tall it
+    approaches 180 deg, so the movement is a straightforward increase. Knee
+    extension is used as the primary measure because it is the most reliably
+    tracked joint of the three involved and is what the standard chair-stand
+    tests are scored on.
+
+    Sit-to-Stand is a functional transfer, not an isolated joint exercise:
+    hip extension and the forward trunk lean that transfers momentum are
+    reported alongside it (see sts_phase / comp_sit_to_stand).
+    """
+    s = _side_ids(side)
+    needed = (s["hip"], s["knee"], s["ankle"])
+    if any(j not in joints for j in needed):
+        return None
+    return vertex_angle(joints[s["hip"]], joints[s["knee"]], joints[s["ankle"]])
+
+
+def sts_phase(joints, side="Right", calib=None):
+    """Which part of the chair rise the patient is in.
+
+    The clinically interesting failure is skipping the forward trunk lean and
+    trying to rise straight up, which loads the knees instead of using
+    momentum. Naming the phases lets the game coach it and the report show it.
+    """
+    knee = angle_sit_to_stand(joints, side)
+    if knee is None:
+        return "unknown"
+    frame = body_frame(joints)
+    lean = 0.0
+    if frame is not None and SPINE_BASE in joints and SPINE_SHOULDER in joints:
+        x, y, z = frame
+        spine = _v(joints[SPINE_SHOULDER]) - _v(joints[SPINE_BASE])
+        ref = _v(calib["spine"]) if (calib and "spine" in calib) else np.array([0.0, 1.0, 0.0])
+        lean = abs(signed_projected_angle(spine, ref, x))
+    if knee < 105:
+        return "lean forward" if lean > 18 else "seated"
+    if knee < 150:
+        return "rising"
+    return "standing"
+
+
+def comp_sit_to_stand(joints, side="Right", calib=None):
+    """Compensation for a chair rise.
+
+    Flags asymmetric loading — pushing up through one leg — which is the most
+    common and most clinically meaningful compensation in this transfer.
+    """
+    s_r, s_l = _side_ids("Right"), _side_ids("Left")
+    kr = angle_sit_to_stand(joints, "Right")
+    kl = angle_sit_to_stand(joints, "Left")
+    if kr is not None and kl is not None and abs(kr - kl) > 25.0:
+        heavier = "left" if kr > kl else "right"
+        return True, f"Uneven push-off - loading the {heavier} leg. Rise evenly."
+    # Excessive lateral trunk shift also indicates one-sided loading.
+    if calib and "spine" in calib and SPINE_BASE in joints and SPINE_SHOULDER in joints:
+        frame = body_frame(joints)
+        if frame is not None:
+            x, y, z = frame
+            spine = _v(joints[SPINE_SHOULDER]) - _v(joints[SPINE_BASE])
+            if abs(signed_projected_angle(spine, _v(calib["spine"]), z)) > 20.0:
+                return True, "Trunk shifting sideways - keep your weight centred."
+    return False, ""
+
+
 def angle_neck_flexion(joints, side=None, calib=None):
     """Sagittal plane. Positive = flexion (chin to chest), negative = extension.
     Uses the 3D Head-Neck position vector (robust on real Kinect - the head
@@ -407,7 +555,150 @@ def capture_calibration(joints, side):
     q = get_head_orientation(joints)
     if q is not None:
         calib["head_quat0"] = q
+    # Neutral standing posture (hip height, torso length, resting knee angle)
+    # for the full-body gesture reader used by the endless-runner game.
+    calib.update(posture_baseline(joints))
     return calib
+
+
+# ---------------------------------------------------------------------------
+# Full-body posture gestures (endless-runner control scheme)
+#
+# Three whole-body movements, read straight off the skeleton:
+#   lateral trunk lean  -> steer left / centre / right
+#   hip rise            -> jump
+#   hip drop + knee bend-> crouch / squat
+#
+# Everything is normalized by the patient's own torso length, so the same
+# thresholds work for a child and a tall adult without re-tuning. All measures
+# are taken RELATIVE to the calibration snapshot captured during the "get in
+# position" window, so a patient who naturally stands slightly asymmetric or
+# soft-kneed still starts from a neutral reading.
+# ---------------------------------------------------------------------------
+
+# Fractions of torso length. Chosen so a deliberate movement triggers but
+# normal postural sway does not.
+LEAN_ENTER_DEG = 12.0    # lean past this to change lane
+LEAN_EXIT_DEG = 7.0      # ...and come back inside this to re-centre (hysteresis)
+JUMP_RISE_FRAC = 0.10    # hips must rise 10% of torso length
+CROUCH_DROP_FRAC = 0.13  # hips must drop 13% of torso length
+CROUCH_KNEE_DEG = 148.0  # ...or knees bend past this
+
+
+def posture_baseline(joints):
+    """Neutral posture reference: hip height, torso length, knee angles.
+
+    Stored in the calibration dict so gestures are measured as a CHANGE from
+    how this particular patient actually stands.
+    """
+    out = {}
+    if SPINE_BASE in joints and SPINE_SHOULDER in joints:
+        torso = float(np.linalg.norm(_v(joints[SPINE_SHOULDER]) - _v(joints[SPINE_BASE])))
+        if torso > 1e-6:
+            out["torso_len"] = torso
+            out["hip_y"] = float(joints[SPINE_BASE][1])
+    knees = []
+    for side in ("Left", "Right"):
+        a = angle_knee_flexion(joints, side)
+        if a is not None:
+            knees.append(a)
+    if knees:
+        out["knee_neutral"] = float(sum(knees) / len(knees))
+    return out
+
+
+def compute_posture_gestures(joints, calib=None, prev=None):
+    """Lane / jump / crouch state for the endless-runner game.
+
+    prev : the previous frame's returned dict, used for lane hysteresis so the
+           player doesn't flicker between lanes while hovering on a threshold.
+
+    Returns a dict:
+      lane        -1 (left) | 0 (centre) | 1 (right)
+      lean        signed lateral trunk lean in degrees (+ = patient's right)
+      jump        bool      jumpRise   hip rise as a fraction of torso length
+      crouch      bool      crouchDrop hip drop as a fraction of torso length
+      knee        mean knee angle (deg) or None
+      tracked     bool      whether there was enough skeleton to judge
+    """
+    out = {"lane": 0, "lean": 0.0, "jump": False, "crouch": False,
+           "jumpRise": 0.0, "crouchDrop": 0.0, "knee": None, "tracked": False}
+
+    if SPINE_BASE not in joints or SPINE_SHOULDER not in joints:
+        return out
+
+    spine = _v(joints[SPINE_SHOULDER]) - _v(joints[SPINE_BASE])
+    torso_now = float(np.linalg.norm(spine))
+    if torso_now < 1e-6:
+        return out
+    out["tracked"] = True
+
+    calib = calib or {}
+    torso = float(calib.get("torso_len") or torso_now)
+    if torso < 1e-6:
+        torso = torso_now
+
+    # ---- 1. lateral trunk lean (frontal plane) -> lane ----------------------
+    # Frontal plane normal = the patient's forward axis, built from the
+    # shoulder line crossed with world up. Using the shoulder line (rather than
+    # world x) keeps the reading honest if the patient stands at an angle.
+    if SHOULDER_LEFT in joints and SHOULDER_RIGHT in joints:
+        lateral = _v(joints[SHOULDER_RIGHT]) - _v(joints[SHOULDER_LEFT])
+    elif HIP_LEFT in joints and HIP_RIGHT in joints:
+        lateral = _v(joints[HIP_RIGHT]) - _v(joints[HIP_LEFT])
+    else:
+        lateral = np.array([1.0, 0.0, 0.0])
+    nl = np.linalg.norm(lateral)
+    lateral = lateral / nl if nl > 1e-9 else np.array([1.0, 0.0, 0.0])
+
+    world_up = np.array([0.0, 1.0, 0.0])
+    forward = np.cross(lateral, world_up)
+    nf = np.linalg.norm(forward)
+    forward = forward / nf if nf > 1e-9 else np.array([0.0, 0.0, 1.0])
+
+    ref = _v(calib["spine"]) if "spine" in calib else world_up
+    if np.linalg.norm(ref) < 1e-9:
+        ref = world_up
+
+    lean = signed_projected_angle(spine, ref, forward)
+    # Positive must mean the patient's RIGHT. Resolve the sign by asking which
+    # way the torso actually displaced along the shoulder line.
+    if float(np.dot(spine / torso_now, lateral)) < 0:
+        lean = -abs(lean)
+    else:
+        lean = abs(lean)
+    out["lean"] = round(float(lean), 2)
+
+    prev_lane = int((prev or {}).get("lane", 0))
+    if abs(lean) >= LEAN_ENTER_DEG:
+        out["lane"] = 1 if lean > 0 else -1
+    elif abs(lean) <= LEAN_EXIT_DEG:
+        out["lane"] = 0
+    else:
+        out["lane"] = prev_lane          # inside the dead-band: hold
+
+    # ---- 2. vertical hip travel -> jump / crouch ---------------------------
+    hip_y = float(joints[SPINE_BASE][1])
+    base_y = float(calib.get("hip_y", hip_y))
+    dy = (hip_y - base_y) / torso
+
+    out["jumpRise"] = round(max(0.0, dy), 4)
+    out["crouchDrop"] = round(max(0.0, -dy), 4)
+    out["jump"] = dy >= JUMP_RISE_FRAC
+
+    knees = [a for a in (angle_knee_flexion(joints, s) for s in ("Left", "Right"))
+             if a is not None]
+    if knees:
+        out["knee"] = round(float(sum(knees) / len(knees)), 2)
+
+    # Crouch fires on EITHER a hip drop or clear knee flexion — a patient in a
+    # chair or with limited squat depth still registers via the knees.
+    knee_bent = out["knee"] is not None and out["knee"] <= CROUCH_KNEE_DEG
+    out["crouch"] = (-dy >= CROUCH_DROP_FRAC) or knee_bent
+    if out["jump"]:
+        out["crouch"] = False            # can't be both; rising wins
+
+    return out
 
 
 def _vector_drift(joints, j_from, j_to, calib, key, threshold, message):
@@ -598,6 +889,29 @@ EXERCISES = {
         "uses_side": False,
         "sim": "neck_rotation",
     },
+    "Trunk Flexion (Sit-Up)": {
+        "family": "Segment-vs-Body Frame",
+        "angle_fn": angle_trunk_flexion,
+        "comp_fn": comp_pelvic_tilt,
+        "direction": "increase",
+        "default_target": 60.0,
+        "start_angle": 15.0,
+        "uses_side": False,
+        "sim": "trunk_flexion",
+    },
+    # Functional transfer, not an isolated joint movement. One of the most
+    # widely used clinical measures of lower-limb function (30-second chair
+    # stand test, five-times sit-to-stand).
+    "Sit-to-Stand": {
+        "family": "Single-Vertex Angle",
+        "angle_fn": angle_sit_to_stand,
+        "comp_fn": comp_sit_to_stand,
+        "direction": "increase",
+        "default_target": 160.0,   # knee extension when standing tall
+        "start_angle": 100.0,      # seated with the feet flat
+        "uses_side": True,
+        "sim": "sit_to_stand",
+    },
 }
 
 EXERCISE_NAMES = list(EXERCISES.keys())
@@ -767,6 +1081,26 @@ JOINT_DISPLAY_NAMES = {
     HIP_LEFT: "L.Hip", KNEE_LEFT: "L.Knee", ANKLE_LEFT: "L.Ankle",
     HIP_RIGHT: "R.Hip", KNEE_RIGHT: "R.Knee", ANKLE_RIGHT: "R.Ankle",
     SPINE_SHOULDER: "SpineShoulder",
+    HAND_LEFT: "L.Hand", HAND_RIGHT: "R.Hand",
+    FOOT_LEFT: "L.Foot", FOOT_RIGHT: "R.Foot",
+}
+
+# Names as they appear in the SSE packet and the coordinate log (JOINT_ORDER in
+# game_server.py). These are NOT the display names above: the log says
+# "ShoulderRight" where a clinician-facing table says "R.Shoulder". Reporting
+# code must join on THESE, or every side-specific joint silently comes back
+# empty while the spine columns appear to work.
+JOINT_STREAM_NAMES = {
+    SPINE_BASE: "SpineBase", SPINE_MID: "SpineMid", SPINE_SHOULDER: "SpineShoulder",
+    NECK: "Neck", HEAD: "Head",
+    SHOULDER_LEFT: "ShoulderLeft", ELBOW_LEFT: "ElbowLeft",
+    WRIST_LEFT: "WristLeft", HAND_LEFT: "HandLeft",
+    SHOULDER_RIGHT: "ShoulderRight", ELBOW_RIGHT: "ElbowRight",
+    WRIST_RIGHT: "WristRight", HAND_RIGHT: "HandRight",
+    HIP_LEFT: "HipLeft", KNEE_LEFT: "KneeLeft",
+    ANKLE_LEFT: "AnkleLeft", FOOT_LEFT: "FootLeft",
+    HIP_RIGHT: "HipRight", KNEE_RIGHT: "KneeRight",
+    ANKLE_RIGHT: "AnkleRight", FOOT_RIGHT: "FootRight",
 }
 
 _BODY_FRAME_JOINTS = [SPINE_BASE, SPINE_SHOULDER, SHOULDER_LEFT, SHOULDER_RIGHT]
@@ -786,8 +1120,138 @@ def required_joints(exercise_name, side="Right"):
         "Neck Flexion-Extension": _BODY_FRAME_JOINTS + [NECK, HEAD],
         "Neck Lateral Flexion": _BODY_FRAME_JOINTS + [NECK, HEAD],
         "Neck Rotation": _BODY_FRAME_JOINTS + [NECK, HEAD],
+        "Trunk Flexion (Sit-Up)": _BODY_FRAME_JOINTS + [SPINE_MID, NECK],
+        "Sit-to-Stand": _BODY_FRAME_JOINTS + [s["hip"], s["knee"], s["ankle"]],
     }
     return table.get(exercise_name, [])
+
+
+# ---------------------------------------------------------------------------
+# Reporting: which joints actually MEASURE each exercise
+#
+# required_joints() answers "can we compute this at all". For a clinical report
+# we need a finer split, because a doctor reading a knee report does not want
+# twenty-five columns of coordinates:
+#
+#   primary    : the joints that literally form the measured angle. These are
+#                the ones plotted and exported.
+#   supporting : joints used to build the body reference frame or to detect
+#                compensation (trunk lean, shoulder hiking, pelvic tilt).
+#
+# Anything not in either list is irrelevant to that exercise and is excluded
+# from the per-exercise export entirely.
+# ---------------------------------------------------------------------------
+def measurement_joints(exercise_name, side="Right"):
+    """(primary, supporting) joint-id lists for reporting on this exercise."""
+    s = _side_ids(side)
+    trunk = [SPINE_BASE, SPINE_MID, SPINE_SHOULDER]
+    shoulders = [SHOULDER_LEFT, SHOULDER_RIGHT]
+    pelvis = [HIP_LEFT, HIP_RIGHT]
+
+    table = {
+        # hinge joints: the three points of the measured angle
+        "Elbow Flexion-Extension": (
+            [s["shoulder"], s["elbow"], s["wrist"]], trunk + shoulders),
+        "Knee Flexion-Extension": (
+            [s["hip"], s["knee"], s["ankle"]], trunk + pelvis),
+        # segment-vs-body-frame: the moving segment + the frame it is measured against
+        "Shoulder Flexion-Extension": (
+            [s["shoulder"], s["elbow"]], trunk + shoulders),
+        "Shoulder Abduction-Adduction": (
+            [s["shoulder"], s["elbow"]], trunk + shoulders),
+        "Hip Flexion-Extension": (
+            [s["hip"], s["knee"]], trunk + pelvis),
+        "Hip Abduction-Adduction": (
+            [s["hip"], s["knee"], s["ankle"]], trunk + pelvis),
+        "Hip Internal-External Rotation": (
+            [s["knee"], s["ankle"]], trunk + pelvis),
+        "Neck Flexion-Extension": ([NECK, HEAD], trunk + shoulders),
+        "Neck Lateral Flexion": ([NECK, HEAD], trunk + shoulders),
+        "Neck Rotation": ([NECK, HEAD], trunk + shoulders),
+        "Trunk Flexion (Sit-Up)": (
+            [SPINE_BASE, SPINE_MID, SPINE_SHOULDER], shoulders + pelvis),
+        # Chair rise: the knee is the measured vertex, but both legs and the
+        # trunk matter — asymmetric push-off is the key compensation.
+        "Sit-to-Stand": (
+            [s["hip"], s["knee"], s["ankle"]],
+            trunk + pelvis + [KNEE_LEFT, KNEE_RIGHT, ANKLE_LEFT, ANKLE_RIGHT]),
+        # whole-body games: no single measured angle, so report the limbs used
+        "Free Movement": (
+            [WRIST_LEFT, WRIST_RIGHT, HAND_LEFT, HAND_RIGHT],
+            trunk + shoulders + pelvis),
+        "Endless Runner": (
+            trunk + [KNEE_LEFT, KNEE_RIGHT],
+            shoulders + pelvis + [ANKLE_LEFT, ANKLE_RIGHT, HEAD]),
+    }
+    primary, supporting = table.get(exercise_name, ([], []))
+    # never list a joint twice
+    supporting = [j for j in supporting if j not in primary]
+    return primary, supporting
+
+
+def measurement_joint_names(exercise_name, side="Right"):
+    """Same split as (stream_name, display_name) pairs.
+
+    Both are returned together so callers cannot accidentally use the pretty
+    name to look up log data (they differ: "ShoulderRight" vs "R.Shoulder").
+    """
+    primary, supporting = measurement_joints(exercise_name, side)
+    pair = lambda j: (JOINT_STREAM_NAMES.get(j, str(j)),
+                      JOINT_DISPLAY_NAMES.get(j, str(j)))
+    return [pair(j) for j in primary], [pair(j) for j in supporting]
+
+
+def angle_definition(exercise_name, side="Right"):
+    """Plain-language description of exactly what the reported angle measures,
+    so a clinician reading the report knows what the number is."""
+    s = "the {} side".format(side.lower())
+    return {
+        "Elbow Flexion-Extension":
+            "Angle at the elbow between the upper arm and the forearm "
+            f"({s}). 180 deg = fully straight; smaller = more flexion.",
+        "Knee Flexion-Extension":
+            "Angle at the knee between the thigh and the shank "
+            f"({s}). 180 deg = fully straight; smaller = more flexion.",
+        "Shoulder Flexion-Extension":
+            "Elevation of the upper arm in the sagittal (forward) plane, "
+            f"measured against the trunk axis ({s}). 0 deg = arm at the side.",
+        "Shoulder Abduction-Adduction":
+            "Elevation of the upper arm in the frontal (sideways) plane, "
+            f"measured against the trunk axis ({s}). 0 deg = arm at the side.",
+        "Hip Flexion-Extension":
+            "Thigh elevation forward relative to the trunk axis "
+            f"({s}). 0 deg = standing upright.",
+        "Hip Abduction-Adduction":
+            f"Thigh movement away from the midline in the frontal plane ({s}).",
+        "Hip Internal-External Rotation":
+            "Rotation about the long axis of the femur, measured from the "
+            f"shank direction with the knee flexed ({s}). Signed: + / - each way.",
+        "Neck Flexion-Extension":
+            "Head pitch in the sagittal plane. Positive = flexion (chin toward "
+            "chest), negative = extension.",
+        "Neck Lateral Flexion":
+            "Head roll in the frontal plane (ear toward shoulder). "
+            "Positive = right, negative = left.",
+        "Neck Rotation":
+            "Head yaw about the vertical axis, relative to the calibrated "
+            "neutral. Positive = right, negative = left. One repetition "
+            "requires reaching the target on BOTH sides.",
+        "Trunk Flexion (Sit-Up)":
+            "Sagittal tilt of the trunk segment (pelvis to upper spine) away "
+            "from its calibrated upright neutral. Positive = curling forward.",
+        "Sit-to-Stand":
+            "Knee extension angle during a chair rise "
+            f"({s}). Roughly 90 deg seated with the feet flat, approaching "
+            "180 deg standing tall; higher is a more complete stand. The rise "
+            "should begin with a forward trunk lean to transfer momentum, "
+            "and both legs should push evenly.",
+        "Free Movement":
+            "No single joint angle — this is a whole-body reaching task scored "
+            "on hand travel, workspace and symmetry.",
+        "Endless Runner":
+            "No single joint angle — whole-body posture task: lateral trunk "
+            "lean to steer, hip rise to jump, hip drop / knee flexion to crouch.",
+    }.get(exercise_name, "")
 
 
 def missing_joints(exercise_name, joints, side="Right"):
@@ -805,6 +1269,60 @@ def compute_angle(exercise_name, joints, side="Right", calib=None):
     if exercise_name.startswith("Neck"):
         return fn(joints, side, calib)
     return fn(joints, side)
+
+
+def compute_angle_bilateral(exercise_name, joints, calib=None):
+    """Measure BOTH sides of a side-specific exercise.
+
+    Returns {"left", "right", "limiting", "used", "symmetry"}:
+      left/right : each side's angle (or None if that limb isn't tracked)
+      limiting   : the side that has travelled LESS toward the target
+      used       : that limiting side's angle
+      symmetry   : 0..1, how equal the two sides are (1.0 = identical)
+
+    Rep validation runs on the LIMITING side, so a bilateral repetition only
+    counts when BOTH limbs reached the target. Averaging the two would let a
+    strong limb mask a weak one — the opposite of what bilateral training is
+    for, and clinically misleading.
+    """
+    cfg = EXERCISES.get(exercise_name)
+    if cfg is None:
+        return {"left": None, "right": None, "limiting": None,
+                "used": None, "symmetry": None}
+
+    def one(sd):
+        fn = cfg["angle_fn"]
+        try:
+            if exercise_name.startswith("Neck"):
+                return fn(joints, sd, calib)
+            return fn(joints, sd)
+        except Exception:
+            return None
+
+    left, right = one("Left"), one("Right")
+    if left is None and right is None:
+        return {"left": None, "right": None, "limiting": None,
+                "used": None, "symmetry": None}
+    if left is None or right is None:
+        only = "Right" if left is None else "Left"
+        return {"left": left, "right": right, "limiting": only,
+                "used": right if left is None else left, "symmetry": None}
+
+    direction = cfg.get("direction", "increase")
+    if direction == "decrease":
+        # smaller angle = further through the movement, so the LARGER angle lags
+        limiting = "Left" if left > right else "Right"
+    elif direction in ("bidirectional", "sweep"):
+        limiting = "Left" if abs(left) < abs(right) else "Right"
+    else:                                   # 'increase'
+        limiting = "Left" if left < right else "Right"
+
+    used = left if limiting == "Left" else right
+    hi, lo = max(abs(left), abs(right)), min(abs(left), abs(right))
+    symmetry = round(lo / hi, 3) if hi > 1e-6 else 1.0
+
+    return {"left": round(left, 2), "right": round(right, 2),
+            "limiting": limiting, "used": used, "symmetry": symmetry}
 
 
 def check_compensation(exercise_name, joints, side, calib):

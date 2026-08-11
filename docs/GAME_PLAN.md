@@ -1,5 +1,24 @@
 # Rehabilitation Games Plan (Rehametrics-style)
 
+> ## ⚠️ STATUS: ORIGINAL PLAN — SUPERSEDED
+>
+> This is the **pre-implementation design document**, kept for rationale and
+> history. Several decisions below changed during the build. For what is
+> actually shipped and running, see **[`GAMES.md`](GAMES.md)**.
+>
+> | Planned here | Actually shipped |
+> |---|---|
+> | WebSocket (`websockets` lib) | **Server-Sent Events** — `GET /stream`, 30 Hz JSON, in `game_server.py` |
+> | Phaser 3 | **Plain Canvas 2D** — no engine, no CDN, no build step |
+> | Goal Keeper = Hip Abduction | Goalkeeper = **Free Movement** (bimanual hand reach) |
+> | Balloon Lift (Shoulder Flexion) | Replaced by **Balloon Popping** (Free Movement) |
+> | Windshield Wiper (Hip Rotation) | Not shipped |
+> | Bobblehead Garden (Neck Flexion) | Shipped as **Woodpecker** |
+> | 10 games | **11 games** (+ Sit-Up Booster, Monster Blaster) |
+>
+> The core principle below **did hold**: the Python engine remains the single
+> source of truth, and games are pure renderers that cannot fake a rep.
+
 Goal: browser-based (JavaScript) exercise games driven by the existing Python
 Kinect engine. The Python engine remains the single source of truth for angles,
 movement-plane gating, rep validation, and reports — games can never fake a rep.

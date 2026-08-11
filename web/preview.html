@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Game UI Preview — no server required</title>
+<style>
+  body { margin:0; background:#020617; color:#e2e8f0; font-family:"Segoe UI",sans-serif; }
+  header { display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding:14px 22px;
+           background:#0f172a; border-bottom:1px solid #1e293b; }
+  h1 { font-size:16px; margin:0; letter-spacing:.06em; color:#38bdf8; }
+  button { background:#1e293b; color:#e2e8f0; border:1px solid #334155; border-radius:9px;
+           padding:8px 14px; font-weight:700; cursor:pointer; font-size:13px; }
+  button.on { background:#0284c7; border-color:#38bdf8; }
+  label { font-size:12px; color:#94a3b8; }
+  canvas { display:block; width:min(1280px, 96vw); margin:18px auto; border-radius:14px;
+           box-shadow:0 20px 60px rgba(0,0,0,.6); }
+  .note { text-align:center; color:#64748b; font-size:12px; padding-bottom:24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>GAME UI PREVIEW</h1>
+  <span id="picker"></span>
+  <label>Motion <input id="speed" type="range" min="0" max="200" value="100" style="vertical-align:middle"></label>
+  <button id="grasp">Grasp: auto</button>
+  <label>Difficulty
+    <select id="diff"><option>Slow</option><option selected>Medium</option><option>Hard</option></select>
+  </label>
+</header>
+<canvas id="c" width="1280" height="720"></canvas>
+<p class="note">
+  Synthetic skeleton — mirrors the Python simulator's <code>free_reach</code> / <code>trunk_flexion</code>
+  patterns. No Kinect and no backend needed.
+</p>
+
+<script src="avatar.js"></script>
+<script src="fx2.js"></script>
+<script src="games.js"></script>
+<script>
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+let cur = null, speed = 1, graspMode = "auto";
+
+/* ---- synthetic 25-joint skeleton, same maths as kinect_reader._simulator_loop ---- */
+function synthJoints(T, kind) {
+  const J = {
+    SpineBase:[0,0,2], SpineMid:[0,.25,2], SpineShoulder:[0,.5,2], Neck:[0,.6,2], Head:[0,.76,2],
+    ShoulderLeft:[-.2,.5,2], ShoulderRight:[.2,.5,2],
+    HipLeft:[-.1,0,2], KneeLeft:[-.1,-.45,2], AnkleLeft:[-.1,-.9,2], FootLeft:[-.1,-.95,1.9],
+    HipRight:[.1,0,2], KneeRight:[.1,-.45,2], AnkleRight:[.1,-.9,2], FootRight:[.1,-.95,1.9],
+    ElbowLeft:[-.2,.2,2], WristLeft:[-.2,-.1,2], HandLeft:[-.2,-.2,2],
+    ElbowRight:[.2,.2,2], WristRight:[.2,-.1,2], HandRight:[.2,-.2,2],
+  };
+
+  if (kind === "runner") {                     // endless runner: lean / jump / squat
+    const cyc = T % 12;
+    let lean = 0, hop = 0, squat = 0;
+    if (cyc < 2)       lean = 22 * Math.sin(cyc / 2 * Math.PI);
+    else if (cyc < 4)  lean = -22 * Math.sin((cyc - 2) / 2 * Math.PI);
+    else if (cyc < 6)  hop = 0.16 * Math.max(0, Math.sin((cyc - 4) * Math.PI));
+    else if (cyc < 8)  squat = 0.16 * Math.max(0, Math.sin((cyc - 6) / 2 * Math.PI));
+    else if (cyc < 10) { lean = 20; hop = 0.15 * Math.max(0, Math.sin((cyc - 8) / 2 * Math.PI)); }
+    const th = lean * Math.PI / 180, dy = hop - squat, L = 0.5;
+    const hy = dy;
+    J.SpineBase = [0, hy, 2];
+    J.SpineMid = [0.5*L*Math.sin(th), hy + 0.5*L*Math.cos(th), 2];
+    J.SpineShoulder = [L*Math.sin(th), hy + L*Math.cos(th), 2];
+    const ss = J.SpineShoulder;
+    J.Neck = [ss[0]+0.10*Math.sin(th), ss[1]+0.10*Math.cos(th), 2];
+    J.Head = [ss[0]+0.26*Math.sin(th), ss[1]+0.26*Math.cos(th), 2];
+    for (const [S,E,W,H,off] of [["ShoulderLeft","ElbowLeft","WristLeft","HandLeft",-0.2],
+                                 ["ShoulderRight","ElbowRight","WristRight","HandRight",0.2]]) {
+      J[S]=[ss[0]+off, ss[1], 2];
+      J[E]=[ss[0]+off*1.1, ss[1]-0.30, 2];
+      J[W]=[ss[0]+off*1.2, ss[1]-0.58, 2];
+      J[H]=[ss[0]+off*1.2, ss[1]-0.68, 2];
+    }
+    const kb = squat > 0 ? (60 * squat / 0.16) * Math.PI / 180 : 0;
+    for (const [HP,K,A,F,xo] of [["HipLeft","KneeLeft","AnkleLeft","FootLeft",-0.1],
+                                 ["HipRight","KneeRight","AnkleRight","FootRight",0.1]]) {
+      J[HP]=[xo, hy, 2];
+      const ky = hy - 0.45*Math.cos(kb);
+      J[K]=[xo, ky, 2 - 0.45*Math.sin(kb)];
+      J[A]=[xo, ky-0.45+hop*0.4, 2];
+      J[F]=[xo, ky-0.50+hop*0.4, 1.95];
+    }
+  } else if (kind === "trunk") {                // sit-up: trunk folds forward
+    const th = (0.5 - 0.5 * Math.cos(T * 1.1)) * (Math.PI / 3);
+    const sb = J.SpineBase, L = 0.5;
+    J.SpineShoulder = [sb[0], sb[1] + L*Math.cos(th), sb[2] - L*Math.sin(th)];
+    J.Neck = [J.SpineShoulder[0], J.SpineShoulder[1]+.10*Math.cos(th), J.SpineShoulder[2]-.10*Math.sin(th)];
+    J.Head = [J.SpineShoulder[0], J.SpineShoulder[1]+.26*Math.cos(th), J.SpineShoulder[2]-.26*Math.sin(th)];
+    for (const [s,e,w,h] of [["ShoulderLeft","ElbowLeft","WristLeft","HandLeft"],
+                             ["ShoulderRight","ElbowRight","WristRight","HandRight"]]) {
+      const sg = s.endsWith("Left") ? -1 : 1;
+      J[s] = [sg*.2, J.SpineShoulder[1], J.SpineShoulder[2]];
+      J[e] = [sg*.2, J[s][1]-.28*Math.cos(th), J[s][2]-.28*Math.sin(th)];
+      J[w] = [sg*.2, J[e][1]-.28*Math.cos(th), J[e][2]-.28*Math.sin(th)];
+      J[h] = [sg*.2, J[w][1]-.09, J[w][2]];
+    }
+    J.KneeLeft=[-.1,-.30,1.6]; J.KneeRight=[.1,-.30,1.6];
+    J.AnkleLeft=[-.1,-.72,1.7]; J.AnkleRight=[.1,-.72,1.7];
+  } else {                                     // free_reach: both arms sweep
+    for (const [S,E,W,H,sg,ph] of [["ShoulderLeft","ElbowLeft","WristLeft","HandLeft",-1,0],
+                                   ["ShoulderRight","ElbowRight","WristRight","HandRight",1,Math.PI*.75]]) {
+      const sh = J[S];
+      const ax = .34*Math.sin(T+ph), ay = .30*Math.sin(T*1.4+ph);
+      let dx = sg*(.45+ax*.9), dy = -.25+ay*1.6, dz = -.30-.18*Math.cos(T+ph);
+      const n = Math.hypot(dx,dy,dz) || 1; dx/=n; dy/=n; dz/=n;
+      J[E] = [sh[0]+.30*dx, sh[1]+.30*dy, sh[2]+.30*dz];
+      J[W] = [sh[0]+.60*dx, sh[1]+.60*dy, sh[2]+.60*dz];
+      J[H] = [sh[0]+.69*dx, sh[1]+.69*dy, sh[2]+.69*dz];
+    }
+    const shift = .06*Math.sin(T*.55);
+    for (const k in J) J[k] = [J[k][0]+shift, J[k][1], J[k][2]];
+  }
+
+  // fingertips / thumbs — grasp cycle crosses the 0.10 m threshold
+  for (const [W,H,TIP,TH,sg,ph] of [["WristLeft","HandLeft","HandTipLeft","ThumbLeft",-1,0],
+                                    ["WristRight","HandRight","HandTipRight","ThumbRight",1,Math.PI]]) {
+    const h=J[H], w=J[W];
+    let dx=h[0]-w[0], dy=h[1]-w[1], dz=h[2]-w[2];
+    const n=Math.hypot(dx,dy,dz)||1; dx/=n; dy/=n; dz/=n;
+    const off = graspMode==="auto" ? .10+.07*Math.sin(T*1.1+ph) : (graspMode==="closed"?.04:.17);
+    J[TIP]=[h[0]+dx*off,h[1]+dy*off,h[2]+dz*off];
+    J[TH]=[h[0]+sg*off*.5,h[1]+.03,h[2]];
+  }
+  return J;
+}
+
+const fxStub = { parts:[], confetti(x,y,c){ for(let i=0;i<26;i++)
+    this.parts.push({x,y,vx:(Math.random()-.5)*9,vy:-Math.random()*8-2,c,life:1}); },
+  draw(g){ this.parts=this.parts.filter(p=>p.life>0);
+    for(const p of this.parts){ p.x+=p.vx;p.y+=p.vy;p.vy+=.25;p.life-=.016;
+      g.globalAlpha=Math.max(0,p.life); g.fillStyle=p.c; g.fillRect(p.x,p.y,7,7);} g.globalAlpha=1; } };
+
+/* ---- picker ---- */
+const picker = document.getElementById("picker");
+GAMES.forEach(g => {
+  const b = document.createElement("button");
+  b.textContent = `${g.icon} ${g.title}`;
+  b.onclick = () => { select(g, b); };
+  picker.appendChild(b);
+});
+function select(g, btn) {
+  [...picker.children].forEach(x => x.classList.remove("on"));
+  btn.classList.add("on");
+  GameDiff.sync(document.getElementById("diff").value, 1);
+  cur = g; g.init();
+}
+// changing difficulty re-inits the current game so the change is immediate
+document.getElementById("diff").onchange = () => {
+  GameDiff.sync(document.getElementById("diff").value, 1);
+  if (cur) cur.init();
+};
+select(GAMES.find(g => g.id === "balloon_pop"), picker.children[7]);
+
+document.getElementById("speed").oninput = e => speed = e.target.value / 100;
+document.getElementById("grasp").onclick = e => {
+  graspMode = graspMode === "auto" ? "closed" : graspMode === "closed" ? "open" : "auto";
+  e.target.textContent = "Grasp: " + graspMode;
+};
+
+let T = 0, lastRep = 0, prevG = null;
+function loop(t) {
+  requestAnimationFrame(loop);
+  if (!cur) return;
+  T += 0.02 * speed;
+  ctx.clearRect(0, 0, GAME_W, GAME_H);
+
+  const trunk = cur.id === "sit_to_stand";
+  const runner = cur.id === "runner";
+  const J = synthJoints(T, runner ? "runner" : trunk ? "trunk" : "reach");
+  const cyc = 0.5 - 0.5 * Math.cos(T * 1.1);
+  const gap = Math.hypot(J.HandTipLeft[0]-J.HandLeft[0], J.HandTipLeft[1]-J.HandLeft[1], J.HandTipLeft[2]-J.HandLeft[2]);
+  const gapR = Math.hypot(J.HandTipRight[0]-J.HandRight[0], J.HandTipRight[1]-J.HandRight[1], J.HandTipRight[2]-J.HandRight[2]);
+
+  // Mirror of exercises.compute_posture_gestures so the runner is playable here.
+  // (In the real app this arrives on the packet from the Python engine.)
+  const torso = Math.hypot(J.SpineShoulder[0]-J.SpineBase[0], J.SpineShoulder[1]-J.SpineBase[1]);
+  const leanDeg = Math.atan2(J.SpineShoulder[0]-J.SpineBase[0], J.SpineShoulder[1]-J.SpineBase[1]) * 180/Math.PI;
+  const dyN = (J.SpineBase[1] - 0) / (torso || 0.5);
+  const kneeV = (a,b,c) => {
+    const u=[a[0]-b[0],a[1]-b[1],a[2]-b[2]], v=[c[0]-b[0],c[1]-b[1],c[2]-b[2]];
+    const d=(u[0]*v[0]+u[1]*v[1]+u[2]*v[2])/((Math.hypot(...u)*Math.hypot(...v))||1e-9);
+    return Math.acos(Math.max(-1,Math.min(1,d)))*180/Math.PI;
+  };
+  const knee = (kneeV(J.HipLeft,J.KneeLeft,J.AnkleLeft) + kneeV(J.HipRight,J.KneeRight,J.AnkleRight))/2;
+  prevG = {
+    tracked: true, lean: leanDeg, knee,
+    lane: Math.abs(leanDeg) >= 12 ? (leanDeg > 0 ? 1 : -1)
+        : Math.abs(leanDeg) <= 7 ? 0 : (prevG ? prevG.lane : 0),
+    jump: dyN >= 0.10, crouch: (dyN <= -0.13 || knee <= 148) && !(dyN >= 0.10),
+    jumpRise: Math.max(0, dyN), crouchDrop: Math.max(0, -dyN),
+  };
+
+  // Chair-rise phase, mirroring exercises.sts_phase (the engine sends this as
+  // s.phase in the real app).
+  const stsCyc = 0.5 - 0.5 * Math.cos(T * 1.1);
+  const stsKnee = 90 + 85 * stsCyc;
+  const stsPhase = stsKnee < 105 ? (stsCyc > 0.05 ? "lean forward" : "seated")
+                 : stsKnee < 150 ? "rising" : "standing";
+
+  const s = {
+    gestures: prevG,
+    phase: runner ? null : stsPhase,
+    joints: J, mode: "simulated", running: true,
+    handState: { left: gap<.10?"closed":"open", right: gapR<.10?"closed":"open",
+                 distLeft: +gap.toFixed(4), distRight: +gapR.toFixed(4) },
+    p: cur.plane === "Side View" || trunk ? cyc : Math.sin(T),
+    angle: trunk ? cyc * 60 : 40 + cyc * 60,
+    target: 60, reps: Math.floor(T/5.7), valid: Math.floor(T/5.7), discarded: 0,
+  };
+
+  // fire a rep on each cycle peak so onRep FX are visible
+  if (cyc > 0.985 && t - lastRep > 900) { lastRep = t; cur.onRep && cur.onRep(fxStub); }
+
+  cur.draw(ctx, s, fxStub, t);
+  fxStub.draw(ctx);
+  GameDiff.badge(ctx);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

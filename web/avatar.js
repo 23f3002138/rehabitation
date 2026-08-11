@@ -292,6 +292,267 @@ function profileSeatedLeg(ctx, hipX, hipY, p) {
   headShape(ctx, shX - 6, shY - 30, 26, 0.85, 0, 0);
 }
 
+/**
+ * sitToStandFigure — 2.5D side view of a chair rise (sit-to-stand).
+ *
+ * This is a functional TRANSFER, not a crunch. The movement, and what this
+ * draws, follows the real sequence a therapist looks for:
+ *
+ *   1. seated, feet flat, shins vertical, thighs horizontal on the seat
+ *   2. trunk leans FORWARD over the feet — the momentum-transfer phase
+ *   3. hips lift off the seat and travel forward-and-up
+ *   4. knees and hips extend together
+ *   5. standing tall, trunk vertical again
+ *
+ * The feet stay planted throughout, so the knee angle is solved by 2-bone IK
+ * from the fixed ankle to the travelling hip — exactly how the real joint
+ * behaves, rather than being animated independently and drifting out of sync.
+ *
+ * p: 0 = seated, 1 = standing.
+ */
+function sitToStandFigure(ctx, ankleX, floorY, p, opts) {
+  const o = Object.assign({ scale: 1, facing: 1, showChair: true }, opts || {});
+  const S = o.scale, F = o.facing;
+  const t = Math.max(0, Math.min(1, p));
+  const smooth = (v) => v * v * (3 - 2 * v);
+
+  const SHANK = 74 * S, THIGH = 76 * S, TORSO = 92 * S;
+  const UPPER = 46 * S, FORE = 44 * S;
+
+  /* ---------- hip travels from the seat to above the ankles ----------
+     Both endpoints are derived from the ANKLE, not the floor. Measuring from
+     the floor leaves the ankle's own offset in the chain, which silently
+     shortens the leg: standing came out at 142 deg of knee extension instead
+     of ~175, and seated at 80 instead of 90. */
+  const ankleY = floorY - 8 * S;
+
+  // Seated: shank vertical (knee directly above the ankle), thigh horizontal
+  // on the seat — geometrically exactly 90 deg of knee flexion.
+  const seatHipX = ankleX - F * THIGH;
+  const seatHipY = ankleY - SHANK;
+  // Standing: hip stacked over the ankle at ~full leg length. Kept a hair
+  // under 1.0 so the IK never hits the straight-leg singularity.
+  const standHipX = ankleX;
+  const standHipY = ankleY - (SHANK + THIGH) * 0.997;
+
+  // The hips do not move until the trunk has begun to lean — rising straight
+  // up without that lean is the classic compensation, so the animation must
+  // not model it as normal.
+  const rise = smooth(Math.max(0, (t - 0.22) / 0.78));
+  const hipX = seatHipX + (standHipX - seatHipX) * rise;
+  const hipY = seatHipY + (standHipY - seatHipY) * rise;
+
+  // Trunk lean is a hump: forward to transfer momentum, then upright.
+  const lean = Math.sin(Math.PI * Math.min(1, t / 0.85)) * 0.60;
+
+  /* ---------- chair (drawn behind; the patient rises off it) ---------- */
+  if (o.showChair) {
+    const sx = seatHipX - F * 46 * S, sw = F * 120 * S;
+    const sy = seatHipY + 16 * S;
+    ctx.fillStyle = "#334155";
+    rr(ctx, Math.min(sx, sx + sw), sy, Math.abs(sw), 13 * S, 4 * S); ctx.fill();
+    ctx.fillStyle = "#1e293b";
+    rr(ctx, Math.min(sx, sx + sw) + 6 * S, sy + 13 * S, 12 * S, floorY - sy - 13 * S, 3 * S); ctx.fill();
+    rr(ctx, Math.max(sx, sx + sw) - 18 * S, sy + 13 * S, 12 * S, floorY - sy - 13 * S, 3 * S); ctx.fill();
+    // backrest, behind the patient
+    rr(ctx, sx - F * 4 * S, sy - 96 * S, F * 13 * S, 100 * S, 4 * S); ctx.fill();
+  }
+
+  // floor line + contact shadow that tightens as they stand
+  ctx.strokeStyle = "rgba(148,163,184,.35)"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(ankleX - 260 * S, floorY); ctx.lineTo(ankleX + 200 * S, floorY); ctx.stroke();
+  ctx.fillStyle = `rgba(2,6,23,${0.16 + rise * 0.14})`;
+  ctx.beginPath();
+  ctx.ellipse(ankleX + F * 6 * S, floorY + 3, (74 - rise * 26) * S, 10 * S, 0, 0, 7);
+  ctx.fill();
+
+  /* ---------- legs: ankle fixed, knee solved by IK ---------- */
+  const knee = solveIK2(ankleX, ankleY, hipX, hipY, SHANK, THIGH, -F);
+
+  const shade = (fn) => {
+    ctx.save(); ctx.globalAlpha = 0.5; ctx.filter = "brightness(0.7)";
+    fn(); ctx.filter = "none"; ctx.restore();
+  };
+
+  // far leg
+  shade(() => {
+    seg(ctx, ankleX - F * 9 * S, ankleY, knee.mx - F * 9 * S, knee.my, 19 * S);
+    seg(ctx, knee.mx - F * 9 * S, knee.my, hipX - F * 9 * S, hipY, 21 * S);
+  });
+
+  /* ---------- torso ---------- */
+  const shX = hipX - F * TORSO * Math.sin(lean);
+  const shY = hipY - TORSO * Math.cos(lean);
+  const headX = shX - F * 30 * S * Math.sin(lean);
+  const headY = shY - 30 * S * Math.cos(lean);
+
+  // far arm swings forward during the lean
+  const swing = Math.sin(Math.PI * Math.min(1, t / 0.85));
+  const elbFarX = shX + F * (16 + swing * 30) * S, elbFarY = shY + UPPER * 0.86;
+  const hndFarX = elbFarX + F * (10 + swing * 26) * S, hndFarY = elbFarY + FORE * 0.82;
+  shade(() => {
+    seg(ctx, shX - F * 8 * S, shY + 6 * S, elbFarX, elbFarY, 12 * S);
+    seg(ctx, elbFarX, elbFarY, hndFarX, hndFarY, 11 * S);
+  });
+
+  seg(ctx, hipX, hipY, shX, shY, 34 * S);
+  ballJoint(ctx, hipX, hipY, 15 * S);
+  ballJoint(ctx, shX, shY, 14 * S);
+
+  /* ---------- near leg (on top) ---------- */
+  seg(ctx, ankleX, ankleY, knee.mx, knee.my, 21 * S);
+  seg(ctx, knee.mx, knee.my, hipX, hipY, 24 * S);
+  ballJoint(ctx, knee.mx, knee.my, 13 * S);
+  ballJoint(ctx, ankleX, ankleY, 11 * S);
+  emoji(ctx, "👟", ankleX + F * 12 * S, floorY - 4 * S, 32 * S);
+
+  /* ---------- head, looking where they are going ---------- */
+  headShape(ctx, headX, headY, 25 * S, F * 0.85, 0, F * (lean * 0.5));
+
+  /* ---------- near arm ---------- */
+  const elbX = shX + F * (18 + swing * 34) * S, elbY = shY + UPPER * 0.82;
+  const hndX = elbX + F * (12 + swing * 30) * S, hndY = elbY + FORE * 0.80;
+  seg(ctx, shX + F * 8 * S, shY + 6 * S, elbX, elbY, 13 * S);
+  seg(ctx, elbX, elbY, hndX, hndY, 12 * S);
+  ballJoint(ctx, elbX, elbY, 9 * S);
+
+  return {
+    hip: [hipX, hipY], knee: [knee.mx, knee.my], shoulder: [shX, shY],
+    head: [headX, headY], ankle: [ankleX, ankleY],
+    lean, rise,
+    // knee angle in degrees, so the game can show the same number the engine
+    // is scoring the patient on
+    kneeAngle: (() => {
+      const a = Math.atan2(ankleY - knee.my, ankleX - knee.mx);
+      const b = Math.atan2(hipY - knee.my, hipX - knee.mx);
+      let d = Math.abs(a - b) * 180 / Math.PI;
+      return d > 180 ? 360 - d : d;
+    })(),
+    phase: t < 0.05 ? "seated" : rise < 0.06 ? "lean forward"
+         : t < 0.92 ? "rising" : "standing",
+  };
+}
+
+/**
+ * sitUpFigure — 2.5D side view of a trunk curl (sit-up) performed on a mat.
+ *
+ * sideFigure() is built for a STANDING mannequin; leaning it over produces a
+ * person toppling sideways, not someone curling up off the floor. A sit-up
+ * needs its own geometry:
+ *
+ *   - the pelvis stays anchored on the mat and does not travel
+ *   - the knees are flexed with the feet planted
+ *   - the spine CURLS: the thoracic segment flexes first and the lumbar last,
+ *     which is the actual movement sequence (chin tuck -> shoulders -> trunk)
+ *   - the head keeps a chin tuck relative to the chest
+ *
+ * Depth is faked properly for 2.5D: the far arm and far leg are drawn first in
+ * a darkened pass, the near limbs on top, and the mat is a perspective
+ * trapezoid with a contact shadow that shortens as the torso lifts.
+ *
+ * p: 0 = lying supine, 1 = fully curled up.
+ */
+function sitUpFigure(ctx, hipX, matY, p, opts) {
+  const o = Object.assign({ scale: 1, facing: 1, showMat: true }, opts || {});
+  const S = o.scale, F = o.facing;          // F = +1 -> knees to the right
+  const t = Math.max(0, Math.min(1, p));
+
+  const LUMBAR = 34 * S, THORAX = 34 * S, NECK = 22 * S;
+  const THIGH = 62 * S, SHANK = 58 * S;
+  const UPPER = 42 * S, FORE = 40 * S;
+
+  const hy = matY - 16 * S;                 // pelvis sits just above the mat
+
+  /* ---------- mat, drawn with perspective depth ---------- */
+  if (o.showMat) {
+    const w = 250 * S, d = 30 * S;
+    ctx.fillStyle = "#0f172a";
+    ctx.beginPath();
+    ctx.moveTo(hipX - w * F, matY);
+    ctx.lineTo(hipX + w * 0.72 * F, matY);
+    ctx.lineTo(hipX + w * 0.72 * F - d * F, matY + d * 0.7);
+    ctx.lineTo(hipX - w * F - d * F, matY + d * 0.7);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#1e293b";
+    rr(ctx, hipX - w * F - (F > 0 ? 0 : 0), matY - 10 * S,
+       w * 1.72 * F, 12 * S, 6 * S); ctx.fill();
+  }
+
+  // contact shadow: tight when lying, small when curled up
+  ctx.fillStyle = `rgba(2,6,23,${0.30 - t * 0.14})`;
+  ctx.beginPath();
+  ctx.ellipse(hipX - 40 * S * F * (1 - t), matY - 2,
+              (110 - t * 52) * S, 11 * S, 0, 0, 7);
+  ctx.fill();
+
+  /* ---------- spine curl ----------
+     Each segment flexes on its own schedule so the back rounds instead of
+     hinging like a plank. Thoracic leads, lumbar follows. */
+  const ease = (v) => v * v * (3 - 2 * v);            // smoothstep
+  const lumbarA = ease(Math.max(0, (t - 0.30) / 0.70)) * 1.15 + 0.12;
+  const thoraxA = ease(Math.min(1, t / 0.75)) * 0.62 + lumbarA;
+  const neckA = thoraxA + 0.10 + (1 - t) * 0.16;      // chin tuck
+
+  // Angles measured from the mat surface; the torso extends "backwards"
+  // (opposite the knees), so x moves by -F.
+  const P0 = [hipX, hy];
+  const P1 = [P0[0] - F * LUMBAR * Math.cos(lumbarA), P0[1] - LUMBAR * Math.sin(lumbarA)];
+  const P2 = [P1[0] - F * THORAX * Math.cos(thoraxA), P1[1] - THORAX * Math.sin(thoraxA)];
+  const HEAD = [P2[0] - F * NECK * Math.cos(neckA), P2[1] - NECK * Math.sin(neckA)];
+
+  /* ---------- legs: pelvis anchored, knees flexed, feet planted ---------- */
+  const kneeX = hipX + F * THIGH * 0.62;
+  const kneeY = hy - THIGH * 0.74;
+  const footX = kneeX + F * SHANK * 0.30;
+  const footY = matY - 6 * S;
+
+  const shade = (fn) => {                    // darkened far-side pass
+    ctx.save(); ctx.globalAlpha = 0.55; ctx.filter = "brightness(0.72)";
+    fn(); ctx.filter = "none"; ctx.restore();
+  };
+
+  // far leg + far arm behind the torso
+  shade(() => {
+    seg(ctx, hipX - 6 * S * F, hy + 3 * S, kneeX - 8 * S * F, kneeY + 4 * S, 20 * S);
+    seg(ctx, kneeX - 8 * S * F, kneeY + 4 * S, footX - 8 * S * F, footY, 17 * S);
+  });
+
+  const shoulder = [P2[0] + F * 4 * S, P2[1] + 5 * S];
+  const elbowFar = [shoulder[0] - F * UPPER * 0.75, shoulder[1] + UPPER * 0.55];
+  const handFar = [HEAD[0] - F * 6 * S, HEAD[1] + 12 * S];
+  shade(() => {
+    seg(ctx, shoulder[0], shoulder[1], elbowFar[0], elbowFar[1], 13 * S);
+    seg(ctx, elbowFar[0], elbowFar[1], handFar[0], handFar[1], 12 * S);
+  });
+
+  /* ---------- torso ---------- */
+  seg(ctx, P0[0], P0[1], P1[0], P1[1], 32 * S);      // lumbar / pelvis block
+  seg(ctx, P1[0], P1[1], P2[0], P2[1], 30 * S);      // thorax
+  seg(ctx, P2[0], P2[1], HEAD[0], HEAD[1], 15 * S);  // neck
+  ballJoint(ctx, P0[0], P0[1], 14 * S);
+  ballJoint(ctx, P1[0], P1[1], 12 * S);
+  ballJoint(ctx, P2[0], P2[1], 12 * S);
+
+  /* ---------- near leg ---------- */
+  seg(ctx, hipX + 6 * S * F, hy, kneeX, kneeY, 23 * S);
+  seg(ctx, kneeX, kneeY, footX, footY, 19 * S);
+  ballJoint(ctx, kneeX, kneeY, 12 * S);
+  emoji(ctx, "👟", footX + 8 * S * F, footY + 2 * S, 30 * S);
+
+  /* ---------- head (chin tucks toward the chest as they curl) ---------- */
+  headShape(ctx, HEAD[0], HEAD[1], 24 * S, F * 0.85, 0, F * (0.30 + t * 0.34));
+
+  /* ---------- near arm: hands behind the head, elbow open ---------- */
+  const elbowNear = [shoulder[0] - F * UPPER * 0.52, shoulder[1] - UPPER * 0.34];
+  const handNear = [HEAD[0] + F * 2 * S, HEAD[1] - 4 * S];
+  seg(ctx, shoulder[0], shoulder[1], elbowNear[0], elbowNear[1], 14 * S);
+  seg(ctx, elbowNear[0], elbowNear[1], handNear[0], handNear[1], 13 * S);
+  ballJoint(ctx, shoulder[0], shoulder[1], 11 * S);
+  ballJoint(ctx, elbowNear[0], elbowNear[1], 9 * S);
+
+  return { hip: P0, chest: P2, head: HEAD, knee: [kneeX, kneeY], trunkAngle: lumbarA };
+}
+
 function personAngles(ctx, opts) {
   const o = Object.assign({
     scale: 1, torsoLean: 0, facing: 1,

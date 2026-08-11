@@ -46,7 +46,7 @@ class JointFrameReader:
         
         # Thread locks
         self.lock = threading.Lock()
-        
+
         # Kinect specific members
         self.kinect = None
 
@@ -60,7 +60,7 @@ class JointFrameReader:
 
         # Simulator state variables
         self.sim_t = 0.0
-        
+
         # Joint definitions (standard names corresponding to PyKinectV2 indices)
         self.JOINT_NAMES = {
             0: "SpineBase",
@@ -93,6 +93,16 @@ class JointFrameReader:
         }
         # Special key for Head JointOrientation quaternion (w, x, y, z)
         self.HEAD_QUAT_KEY = -1
+
+    def set_exercise(self, exercise_name):
+        """Set active exercise for simulator movement generation."""
+        if exercise_name:
+            self.exercise_name = exercise_name
+
+    def set_side(self, side):
+        """Set active side ('Right', 'Left', 'Both') for simulator movement."""
+        if side:
+            self.side = side
 
     def reset_tracking(self):
         """Resets target person lock-on and joint smoothing state."""
@@ -146,8 +156,13 @@ class JointFrameReader:
             self.sim_t = 0.0
 
     def set_side(self, side):
-        """Sets which body side the simulator animates (Left/Right)."""
-        if side in ("Left", "Right"):
+        """Sets which body side the simulator animates.
+
+        "Both" must be accepted here. Rejecting it (the previous behaviour)
+        left self.side on whatever was set before, so choosing bilateral in
+        the UI silently animated — and therefore measured — one limb only.
+        """
+        if side in ("Left", "Right", "Both"):
             with self.lock:
                 self.side = side
                 self.sim_t = 0.0   # restart with a fresh neutral settle
@@ -448,10 +463,22 @@ class JointFrameReader:
             "Neck Flexion-Extension": "neck_flexion",
             "Neck Lateral Flexion": "neck_lateral",
             "Neck Rotation": "neck_rotation",
+            # Core / trunk — was missing, so Sit-Up Booster never animated.
+            "Trunk Flexion (Sit-Up)": "trunk_flexion",
+            "Sit-to-Stand": "sit_to_stand",
+            # Whole-body arcade games (Balloon Popping, Goalkeeper, Monster
+            # Blaster). These have no rep detector, so the simulator sweeps both
+            # arms across the reachable workspace and cycles the hand grasp,
+            # making every free-movement game demoable with no Kinect attached.
+            "Free Movement": "free_reach",
+            # Endless Runner drives its own full-body gesture script.
+            "Endless Runner": "endless_runner",
             # Legacy names
             "Shoulder Flexion": "shoulder_flexion",
             "Shoulder Abduction": "shoulder_abduction",
             "Elbow Flexion": "elbow",
+            "Trunk Flexion": "trunk_flexion",
+            "Sit-Up": "trunk_flexion",
         }
 
         while self.running:
@@ -459,10 +486,21 @@ class JointFrameReader:
                 ex = self.exercise_name
                 side = self.side
             pattern = SIM_PATTERNS.get(ex, "rest")
-            # side-specific joint indices so Left is animated when Left is chosen
-            SH, EL, WR, HA = (8, 9, 10, 11) if side == "Right" else (4, 5, 6, 7)
-            HIP, KNE, ANK, FOO = (16, 17, 18, 19) if side == "Right" else (12, 13, 14, 15)
-            sgn = 1.0 if side == "Right" else -1.0   # +x = patient right
+            # Which limbs this frame animates. "Both" must expand to two sides;
+            # treating it as a single side is what made bilateral sessions
+            # silently one-sided.
+            anim_sides = ["Right", "Left"] if side == "Both" else [side]
+
+            # Primary side indices, kept for the single-side patterns below.
+            SH, EL, WR, HA = (8, 9, 10, 11) if side != "Left" else (4, 5, 6, 7)
+            HIP, KNE, ANK, FOO = (16, 17, 18, 19) if side != "Left" else (12, 13, 14, 15)
+            sgn = 1.0 if side != "Left" else -1.0   # +x = patient right
+
+            def limb_ids(sd):
+                """(shoulder, elbow, wrist, hand, hip, knee, ankle, foot, sign)"""
+                if sd == "Left":
+                    return 4, 5, 6, 7, 12, 13, 14, 15, -1.0
+                return 8, 9, 10, 11, 16, 17, 18, 19, 1.0
 
             # One repetition cycle every 6 seconds, after a 2 s neutral "settle"
             # window so the calibration snapshot is taken on a still, forward pose.
@@ -480,23 +518,27 @@ class JointFrameReader:
 
             if pattern == "elbow":
                 # Elbow angle 180 (fully straight) -> 45 deg, forearm in sagittal plane
-                el = np.array(joints[EL])
-                elbow_angle = math.radians(180.0 - intensity * 135.0)
-                fl = 0.30
-                ang = math.pi - elbow_angle  # forearm angle vs downward vertical
-                # forward = toward the sensor = -z
-                joints[WR] = (el[0], el[1] - fl * math.cos(ang), el[2] - fl * math.sin(ang))
-                joints[HA] = (el[0], el[1] - (fl + 0.1) * math.cos(ang), el[2] - (fl + 0.1) * math.sin(ang))
+                for _sd in anim_sides:
+                    _SH, _EL, _WR, _HA, *_ = limb_ids(_sd)
+                    el = np.array(joints[_EL])
+                    elbow_angle = math.radians(180.0 - intensity * 135.0)
+                    fl = 0.30
+                    ang = math.pi - elbow_angle  # forearm angle vs downward vertical
+                    # forward = toward the sensor = -z
+                    joints[_WR] = (el[0], el[1] - fl * math.cos(ang), el[2] - fl * math.sin(ang))
+                    joints[_HA] = (el[0], el[1] - (fl + 0.1) * math.cos(ang), el[2] - (fl + 0.1) * math.sin(ang))
 
             elif pattern == "knee":
                 # Knee angle 180 (fully straight) -> 60 deg, shank swings backward
-                kn = np.array(joints[KNE])
-                knee_angle = math.radians(180.0 - intensity * 120.0)
-                sl = 0.45
-                ang = math.pi - knee_angle
-                # shank swings backward = away from sensor = +z
-                joints[ANK] = (kn[0], kn[1] - sl * math.cos(ang), kn[2] + sl * math.sin(ang))
-                joints[FOO] = (kn[0], kn[1] - (sl + 0.05) * math.cos(ang), kn[2] + (sl + 0.05) * math.sin(ang))
+                for _sd in anim_sides:
+                    *_a, _HIP, _KNE, _ANK, _FOO, _sg = limb_ids(_sd)
+                    kn = np.array(joints[_KNE])
+                    knee_angle = math.radians(180.0 - intensity * 120.0)
+                    sl = 0.45
+                    ang = math.pi - knee_angle
+                    # shank swings backward = away from sensor = +z
+                    joints[_ANK] = (kn[0], kn[1] - sl * math.cos(ang), kn[2] + sl * math.sin(ang))
+                    joints[_FOO] = (kn[0], kn[1] - (sl + 0.05) * math.cos(ang), kn[2] + (sl + 0.05) * math.sin(ang))
 
             elif pattern == "shoulder_flexion":
                 # Arm raises forward 5 -> 135 deg (straight elbow)
@@ -508,22 +550,26 @@ class JointFrameReader:
 
             elif pattern == "hip_flexion":
                 # Thigh raises forward 0 -> 95 deg
-                hp = np.array(joints[HIP])
-                th = math.radians(intensity * 95.0)
-                tl, sl = 0.45, 0.45
-                kn = (hp[0], hp[1] - tl * math.cos(th), hp[2] - tl * math.sin(th))
-                joints[KNE] = kn
-                joints[ANK] = (kn[0], kn[1] - sl, kn[2])           # shank hangs vertical
-                joints[FOO] = (kn[0], kn[1] - sl - 0.05, kn[2] - 0.05)
+                for _sd in anim_sides:
+                    *_a, _HIP, _KNE, _ANK, _FOO, _sg = limb_ids(_sd)
+                    hp = np.array(joints[_HIP])
+                    th = math.radians(intensity * 95.0)
+                    tl, sl = 0.45, 0.45
+                    kn = (hp[0], hp[1] - tl * math.cos(th), hp[2] - tl * math.sin(th))
+                    joints[_KNE] = kn
+                    joints[_ANK] = (kn[0], kn[1] - sl, kn[2])       # shank hangs vertical
+                    joints[_FOO] = (kn[0], kn[1] - sl - 0.05, kn[2] - 0.05)
 
             elif pattern == "hip_abduction":
                 # Leg raises sideways 0 -> 40 deg toward that side (straight knee)
-                hp = np.array(joints[HIP])
-                th = math.radians(intensity * 40.0)
-                ll = 0.9
-                joints[KNE] = (hp[0] + sgn * 0.5 * ll * math.sin(th), hp[1] - 0.5 * ll * math.cos(th), hp[2])
-                joints[ANK] = (hp[0] + sgn * ll * math.sin(th), hp[1] - ll * math.cos(th), hp[2])
-                joints[FOO] = (hp[0] + sgn * ll * math.sin(th), hp[1] - ll * math.cos(th) - 0.05, hp[2] + 0.05)
+                for _sd in anim_sides:
+                    *_a, _HIP, _KNE, _ANK, _FOO, _sg = limb_ids(_sd)
+                    hp = np.array(joints[_HIP])
+                    th = math.radians(intensity * 40.0)
+                    ll = 0.9
+                    joints[_KNE] = (hp[0] + _sg * 0.5 * ll * math.sin(th), hp[1] - 0.5 * ll * math.cos(th), hp[2])
+                    joints[_ANK] = (hp[0] + _sg * ll * math.sin(th), hp[1] - ll * math.cos(th), hp[2])
+                    joints[_FOO] = (hp[0] + _sg * ll * math.sin(th), hp[1] - ll * math.cos(th) - 0.05, hp[2] + 0.05)
 
             elif pattern == "hip_rotation":
                 # Seated: thigh horizontal forward, shank swings sideways +/-35 deg
@@ -562,19 +608,193 @@ class JointFrameReader:
                 yaw = math.radians(70.0 * swing)
                 joints[self.HEAD_QUAT_KEY] = (math.cos(yaw / 2.0), 0.0, math.sin(yaw / 2.0), 0.0)
 
+            elif pattern == "trunk_flexion":
+                # Sit-up / trunk bending forward 0 -> 75 deg.
+                # Amplitude must OVERSHOOT the prescribed target (60 deg at
+                # Medium, 69 deg at Hard) the way every other sim pattern does.
+                # At exactly 60 deg the detector sits on the knife-edge of
+                # `angle >= target` and flags "Insufficient ROM" on every rep.
+                th = math.radians(intensity * 75.0)
+                sb = np.array(joints[0])
+                sl = 0.50
+                sp_sho = (sb[0], sb[1] + sl * math.cos(th), sb[2] - sl * math.sin(th))
+                joints[20] = sp_sho
+                joints[2] = (sp_sho[0], sp_sho[1] + 0.10 * math.cos(th), sp_sho[2] - 0.10 * math.sin(th))
+                joints[3] = (sp_sho[0], sp_sho[1] + 0.26 * math.cos(th), sp_sho[2] - 0.26 * math.sin(th))
+
+            elif pattern == "free_reach":
+                # Whole-body arcade sweep: both arms trace wide, out-of-phase
+                # ellipses through the frontal reach envelope so free-movement
+                # games (balloons, goalkeeper, blaster) have something to track.
+                # The trunk also sways gently so the projector's spine anchor
+                # is exercised the way a real patient's would be.
+                sweep_t = self.sim_t * 0.9
+                for s_name, (SHi, ELi, WRi, HAi), s_sgn, phase in (
+                        ("Left",  (4, 5, 6, 7),    -1.0, 0.0),
+                        ("Right", (8, 9, 10, 11),   1.0, math.pi * 0.75)):
+                    sh = np.array(joints[SHi])
+                    # ellipse in the frontal plane, biased outward from the body
+                    ax = 0.34 * math.sin(sweep_t + phase)          # lateral
+                    ay = 0.30 * math.sin(sweep_t * 1.4 + phase)    # vertical
+                    ul, fl = 0.30, 0.30
+                    # unit direction from shoulder toward the reach point
+                    dx = s_sgn * (0.45 + ax * 0.9)
+                    dy = -0.25 + ay * 1.6
+                    dz = -0.30 - 0.18 * math.cos(sweep_t + phase)  # toward sensor
+                    n = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
+                    dx, dy, dz = dx / n, dy / n, dz / n
+                    joints[ELi] = (sh[0] + ul * dx, sh[1] + ul * dy, sh[2] + ul * dz)
+                    joints[WRi] = (sh[0] + (ul + fl) * dx, sh[1] + (ul + fl) * dy, sh[2] + (ul + fl) * dz)
+                    joints[HAi] = (sh[0] + (ul + fl + 0.09) * dx,
+                                   sh[1] + (ul + fl + 0.09) * dy,
+                                   sh[2] + (ul + fl + 0.09) * dz)
+                    # Gentle whole-body lateral weight shift. Applied to EVERY joint
+                # so limb lengths stay rigid (shifting only the spine would
+                # visibly stretch the shoulder bones).
+                shift = 0.06 * math.sin(sweep_t * 0.55)
+                for j_id in list(joints.keys()):
+                    if j_id < 0:            # skip orientation quaternion keys
+                        continue
+                    x, y, z = joints[j_id]
+                    joints[j_id] = (x + shift, y, z)
+
+            elif pattern == "sit_to_stand":
+                # Chair rise. Feet stay planted; the hip travels forward-and-up
+                # from the seat while the knees extend, and the trunk leans
+                # forward first to transfer momentum before straightening.
+                #
+                # Phases (matching how the movement is actually performed):
+                #   0.00-0.30  trunk flexes forward, hips still on the seat
+                #   0.30-0.75  hips lift and travel up, knees extend
+                #   0.75-1.00  trunk returns upright, knees finish extending
+                r = intensity                      # 0 = seated, 1 = standing
+                THIGH, SHANK, TORSO = 0.45, 0.45, 0.50
+                ankle_y = -0.90                    # feet on the floor
+                ankle_z = 2.0
+
+                # Trunk lean is a hump: forward, then back upright.
+                lean = math.sin(math.pi * min(1.0, r / 0.85)) * 0.60
+
+                # Hip travels from over/behind the seat to above the ankles.
+                rise = 0.0 if r < 0.22 else (r - 0.22) / 0.78
+                rise = rise * rise * (3 - 2 * rise)          # smoothstep
+                seat_y, seat_z = ankle_y + SHANK, ankle_z - THIGH * 0.92
+                stand_y, stand_z = ankle_y + SHANK + THIGH, ankle_z
+                hip_y = seat_y + (stand_y - seat_y) * rise
+                hip_z = seat_z + (stand_z - seat_z) * rise
+
+                for hip_id, knee_id, ank_id, foot_id, xo in (
+                        (12, 13, 14, 15, -0.10), (16, 17, 18, 19, 0.10)):
+                    ax, ay, az = xo, ankle_y, ankle_z
+                    hx, hy, hz = xo, hip_y, hip_z
+                    joints[hip_id] = (hx, hy, hz)
+                    joints[ank_id] = (ax, ay, az)
+                    joints[foot_id] = (ax, ay - 0.05, az - 0.10)
+                    # Knee by 2-bone IK in the sagittal (y/z) plane, bending
+                    # FORWARD (toward the sensor, -z) so the knee leads.
+                    dy, dz = hy - ay, hz - az
+                    d = math.hypot(dy, dz)
+                    d = max(abs(THIGH - SHANK) + 1e-3, min(d, THIGH + SHANK - 1e-3))
+                    a_cos = max(-1.0, min(1.0, (SHANK*SHANK + d*d - THIGH*THIGH) / (2*SHANK*d)))
+                    base = math.atan2(dz, dy)
+                    ang = base - math.acos(a_cos)     # knee forward of the line
+                    joints[knee_id] = (xo,
+                                       ay + SHANK * math.cos(ang),
+                                       az + SHANK * math.sin(ang))
+
+                # Trunk from the hip, leaning forward (-z) then upright.
+                sb = (0.0, hip_y, hip_z)
+                joints[0] = sb
+                for jid, frac in ((1, 0.5), (20, 1.0)):
+                    joints[jid] = (0.0,
+                                   sb[1] + TORSO * frac * math.cos(lean),
+                                   sb[2] - TORSO * frac * math.sin(lean))
+                ss = joints[20]
+                joints[2] = (0.0, ss[1] + 0.10 * math.cos(lean), ss[2] - 0.10 * math.sin(lean))
+                joints[3] = (0.0, ss[1] + 0.26 * math.cos(lean), ss[2] - 0.26 * math.sin(lean))
+                for sh_id, off in ((4, -0.20), (8, 0.20)):
+                    joints[sh_id] = (off, ss[1], ss[2])
+                    # arms hang forward of the body during the rise
+                    joints[sh_id + 1] = (off, ss[1] - 0.30, ss[2] - 0.10 * (1 - r))
+                    joints[sh_id + 2] = (off, ss[1] - 0.58, ss[2] - 0.18 * (1 - r))
+                    joints[sh_id + 3] = (off, ss[1] - 0.68, ss[2] - 0.20 * (1 - r))
+
+            elif pattern == "endless_runner":
+                # Full-body control scheme for the Endless Runner game:
+                # lean left/right to steer, hop to jump, squat to duck.
+                # Runs a 12 s script so all three gestures are exercised in
+                # order and the game is fully demoable with no Kinect attached.
+                cycle = (self.sim_t - SETTLE) % 12.0
+                lean_deg, hop, squat = 0.0, 0.0, 0.0
+                if cycle < 2.0:                      # lean right
+                    lean_deg = 22.0 * math.sin(cycle / 2.0 * math.pi)
+                elif cycle < 4.0:                    # lean left
+                    lean_deg = -22.0 * math.sin((cycle - 2.0) / 2.0 * math.pi)
+                elif cycle < 6.0:                    # two jumps
+                    hop = 0.16 * max(0.0, math.sin((cycle - 4.0) / 1.0 * math.pi))
+                elif cycle < 8.0:                    # deep squat
+                    squat = 0.16 * max(0.0, math.sin((cycle - 6.0) / 2.0 * math.pi))
+                elif cycle < 10.0:                   # lean right + jump together
+                    lean_deg = 20.0
+                    hop = 0.15 * max(0.0, math.sin((cycle - 8.0) / 2.0 * math.pi))
+                # else: 10..12 s neutral run
+
+                th = math.radians(lean_deg)
+                dy = hop - squat
+                sb = np.array(joints[0])
+                hip_y = sb[1] + dy
+
+                # Torso leans about the hips in the frontal plane (x/y).
+                torso = 0.50
+                sp_sho = (sb[0] + torso * math.sin(th), hip_y + torso * math.cos(th), sb[2])
+                joints[0] = (sb[0], hip_y, sb[2])
+                joints[1] = (sb[0] + 0.5 * torso * math.sin(th),
+                             hip_y + 0.5 * torso * math.cos(th), sb[2])
+                joints[20] = sp_sho
+                joints[2] = (sp_sho[0] + 0.10 * math.sin(th), sp_sho[1] + 0.10 * math.cos(th), sp_sho[2])
+                joints[3] = (sp_sho[0] + 0.26 * math.sin(th), sp_sho[1] + 0.26 * math.cos(th), sp_sho[2])
+                for sh_id, off in ((4, -0.20), (8, 0.20)):
+                    joints[sh_id] = (sp_sho[0] + off, sp_sho[1], sp_sho[2])
+                    joints[sh_id + 1] = (sp_sho[0] + off * 1.1, sp_sho[1] - 0.30, sp_sho[2])
+                    joints[sh_id + 2] = (sp_sho[0] + off * 1.2, sp_sho[1] - 0.58, sp_sho[2])
+                    joints[sh_id + 3] = (sp_sho[0] + off * 1.2, sp_sho[1] - 0.68, sp_sho[2])
+                # Hips follow the pelvis; knees bend when squatting so the
+                # knee-angle branch of the crouch test fires too.
+                knee_bend = math.radians(60.0 * (squat / 0.16)) if squat > 0 else 0.0
+                for hip_id, knee_id, ank_id, foot_id, xo in (
+                        (12, 13, 14, 15, -0.10), (16, 17, 18, 19, 0.10)):
+                    hx = sb[0] + xo
+                    joints[hip_id] = (hx, hip_y, sb[2])
+                    kx, ky = hx, hip_y - 0.45 * math.cos(knee_bend)
+                    joints[knee_id] = (kx, ky, sb[2] - 0.45 * math.sin(knee_bend))
+                    joints[ank_id] = (kx, ky - 0.45 + hop * 0.4, sb[2])
+                    joints[foot_id] = (kx, ky - 0.50 + hop * 0.4, sb[2] - 0.05)
+
             # Keep the 25-joint fingertips/thumbs attached to their hand, so they
             # follow along whenever an arm pattern has moved the hand joint.
-            for wrist_id, hand_id, tip_id, thumb_id, sgn in (
-                    (6, 7, 21, 22, -1.0),      # left  wrist, hand, tip, thumb
-                    (10, 11, 23, 24, 1.0)):    # right wrist, hand, tip, thumb
+            #
+            # `grasp_offset` is what compute_hand_grasp() thresholds to decide
+            # open vs closed. For grasp-driven games we drive it as a slow, full
+            # open->close cycle (well past the ~0.10 m threshold in both
+            # directions) so the fist visibly opens and closes; each hand runs on
+            # its own phase so left and right don't fire simultaneously.
+            grasp_cycle = pattern in ("free_reach", "hand_grasp")
+            for wrist_id, hand_id, tip_id, thumb_id, sgn, gphase in (
+                    (6, 7, 21, 22, -1.0, 0.0),          # left  wrist, hand, tip, thumb
+                    (10, 11, 23, 24, 1.0, math.pi)):    # right wrist, hand, tip, thumb
                 if hand_id in joints and wrist_id in joints:
                     hx, hy, hz = joints[hand_id]
                     wx, wy, wz = joints[wrist_id]
                     dx, dy, dz = hx - wx, hy - wy, hz - wz
                     n = math.sqrt(dx*dx + dy*dy + dz*dz) or 1.0
                     ux, uy, uz = dx/n, dy/n, dz/n
-                    joints[tip_id] = (hx + ux*0.08, hy + uy*0.08, hz + uz*0.08)
-                    joints[thumb_id] = (hx + sgn*0.04, hy + 0.03, hz)
+                    if grasp_cycle:
+                        # 0.03 m (fist closed) .. 0.17 m (fingers extended)
+                        grasp_offset = 0.10 + 0.07 * math.sin(self.sim_t * 1.1 + gphase)
+                    else:
+                        grasp_offset = 0.05 + 0.10 * (0.5 + 0.5 * math.sin(self.sim_t * 1.5))
+                    joints[tip_id] = (hx + ux*grasp_offset, hy + uy*grasp_offset, hz + uz*grasp_offset)
+                    joints[thumb_id] = (hx + sgn*grasp_offset*0.5, hy + 0.03, hz)
 
             # Neutral quaternion if not set
             if self.HEAD_QUAT_KEY not in joints:
@@ -622,18 +842,20 @@ class JointFrameReader:
         """Rotates the straight arm up in the sagittal (forward) or frontal
         (sideways) plane, on the requested body side. For frontal abduction the
         arm swings toward that side (right arm -> +x, left arm -> -x)."""
-        SH, EL, WR, HA = (8, 9, 10, 11) if side == "Right" else (4, 5, 6, 7)
-        sgn = 1.0 if side == "Right" else -1.0
-        sh = np.array(joints[SH])
-        ul, fl = 0.30, 0.30
-        if plane == "sagittal":
-            # forward = toward the sensor = -z (same for both sides)
-            dx, dy, dz = 0.0, -math.cos(angle_rad), -math.sin(angle_rad)
-        else:
-            dx, dy, dz = sgn * math.sin(angle_rad), -math.cos(angle_rad), 0.0
-        joints[EL] = (sh[0] + ul * dx, sh[1] + ul * dy, sh[2] + ul * dz)
-        joints[WR] = (sh[0] + (ul + fl) * dx, sh[1] + (ul + fl) * dy, sh[2] + (ul + fl) * dz)
-        joints[HA] = (sh[0] + (ul + fl + 0.1) * dx, sh[1] + (ul + fl + 0.1) * dy, sh[2] + (ul + fl + 0.1) * dz)
+        sides = ["Right", "Left"] if side == "Both" else [side]
+        for s in sides:
+            SH, EL, WR, HA = (8, 9, 10, 11) if s == "Right" else (4, 5, 6, 7)
+            sgn = 1.0 if s == "Right" else -1.0
+            sh = np.array(joints[SH])
+            ul, fl = 0.30, 0.30
+            if plane == "sagittal":
+                # forward = toward the sensor = -z (same for both sides)
+                dx, dy, dz = 0.0, -math.cos(angle_rad), -math.sin(angle_rad)
+            else:
+                dx, dy, dz = sgn * math.sin(angle_rad), -math.cos(angle_rad), 0.0
+            joints[EL] = (sh[0] + ul * dx, sh[1] + ul * dy, sh[2] + ul * dz)
+            joints[WR] = (sh[0] + (ul + fl) * dx, sh[1] + (ul + fl) * dy, sh[2] + (ul + fl) * dz)
+            joints[HA] = (sh[0] + (ul + fl + 0.1) * dx, sh[1] + (ul + fl + 0.1) * dy, sh[2] + (ul + fl + 0.1) * dz)
 
     def _render_sim_frame(self, joints, ex_name):
         """Renders a placeholder video frame with the simulated skeleton drawn on it."""

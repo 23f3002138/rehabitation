@@ -44,7 +44,7 @@
       <div class="row">
         <div class="col">
           <label>Side</label>
-          <select id="side-select"><option>Right</option><option>Left</option></select>
+          <select id="side-select"><option>Right</option><option>Left</option><option>Both</option></select>
         </div>
         <div class="col">
           <label>Target (°)</label>
@@ -89,18 +89,9 @@
   <!-- ============ GAMES PAGE ============ -->
   <main id="page-games" class="page hidden">
     <div id="game-hub">
-      <h2 class="hub-title">Exercise Games <span class="hub-count">7</span></h2>
+      <h2 class="hub-title">Exercise Games <span class="hub-count">12</span></h2>
       <p class="hub-sub">Driven by the clinical engine — only correct, validated repetitions score points.</p>
       <div id="game-cards" class="game-cards"></div>
-
-      <!-- Rehab Arcade (50 games) temporarily hidden — kept in code, re-enable in app.js buildGameCards() -->
-      <div id="arcade-section">
-        <h2 class="hub-title" style="margin-top:34px">Rehab Arcade <span class="hub-count">50</span></h2>
-        <p class="hub-sub">Whole-body games across 9 therapy domains. Every session logs all 25 joints and computes
-          clinical metrics: reaction time, accuracy, symmetry, center-of-mass sway, hand/foot path length.</p>
-        <div id="arcade-filters" class="arcade-filters"></div>
-        <div id="arcade-cards" class="game-cards"></div>
-      </div>
     </div>
 
     <div id="game-screen" class="hidden">
@@ -112,7 +103,7 @@
         <canvas id="game-canvas"></canvas>
 
         <div id="game-hud-top">
-          <div class="level-card"><div class="lc-label">LEVEL</div><div id="hud-level" class="lc-value">1</div></div>
+          <div class="level-card"><div class="lc-label">LEVEL</div><div id="hud-level" class="lc-value">Medium</div></div>
           <div class="level-card score"><div class="lc-label">SCORE</div><div id="hud-score" class="lc-value">0</div></div>
         </div>
         <div id="game-hud-left">
@@ -147,9 +138,9 @@
         </div>
         <div id="settings-pop" class="ctl-pop hidden">
           <label>Difficulty</label>
-          <select id="difficulty-select"><option>Easy</option><option selected>Normal</option><option>Hard</option></select>
-          <label>Side</label>
-          <select id="game-side"><option>Right</option><option>Left</option></select>
+          <select id="difficulty-select"><option>Slow</option><option selected>Medium</option><option>Hard</option></select>
+          <label>Side / Hand</label>
+          <select id="game-side"><option>Right</option><option>Left</option><option>Both</option></select>
         </div>
       </div>
       <div id="game-feedback" class="feedback game-feedback">Press ▶ when you are in position.</div>
@@ -165,17 +156,25 @@
       <table id="sessions-table">
         <thead><tr>
           <th>Date</th><th>Patient</th><th>Exercise</th><th>Reps</th>
-          <th>ROM°</th><th>Success</th><th>Notes</th>
+          <th>ROM°</th><th>Success</th><th>Clinical report</th><th>Notes</th>
         </tr></thead>
         <tbody></tbody>
       </table>
+    </section>
+
+    <section class="panel reports-panel">
+      <div class="panel-head"><h2>Generated Clinical Reports</h2>
+        <span class="hint">Every session writes a printable report + a per-exercise
+          data file. Sessions recorded before this feature existed will not have one.</span>
+      </div>
+      <div id="report-files" class="report-files"></div>
     </section>
   </main>
 
 </div>
 <script src="avatar.js"></script>
+<script src="fx2.js"></script>
 <script src="games.js"></script>
-<script src="arcade.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

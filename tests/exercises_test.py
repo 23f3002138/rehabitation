@@ -4,6 +4,7 @@ exercise specification document (Exercises 1-10)."""
 import math
 import sys
 import os
+import inspect
 import unittest
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'src'))
@@ -372,6 +373,360 @@ class TestDetectorAllDirections(unittest.TestCase):
             ok, _ = mon.check(j, "Right", now=t)
             t += dt
         self.assertTrue(ok)
+
+
+class TestTrunkFlexion(unittest.TestCase):
+    """Regression cover for angle_trunk_flexion.
+
+    The original implementation measured the spine against body_frame()'s
+    y_hat, which is DEFINED as the normalized spine vector — so it returned
+    0.0 for every pose and the Sit-Up Booster game could never register a rep.
+    These tests pin the real angle down.
+    """
+
+    @staticmethod
+    def _folded(deg):
+        """Body with the torso folded `deg` forward (toward the sensor, -z)."""
+        th = math.radians(deg)
+        L = 0.5
+        return {
+            EX.SPINE_BASE: (0.0, 0.0, 2.0),
+            EX.SPINE_SHOULDER: (0.0, L * math.cos(th), 2.0 - L * math.sin(th)),
+            EX.SHOULDER_LEFT: (-0.2, 0.5, 2.0),
+            EX.SHOULDER_RIGHT: (0.2, 0.5, 2.0),
+            EX.HIP_LEFT: (-0.1, 0.0, 2.0),
+            EX.HIP_RIGHT: (0.1, 0.0, 2.0),
+        }
+
+    def test_upright_is_zero(self):
+        self.assertAlmostEqual(EX.angle_trunk_flexion(self._folded(0)), 0.0, places=3)
+
+    def test_tracks_known_folds(self):
+        for deg in (15, 30, 45, 60, 75, 90):
+            with self.subTest(deg=deg):
+                self.assertAlmostEqual(
+                    EX.angle_trunk_flexion(self._folded(deg)), deg, places=3)
+
+    def test_not_pinned_to_zero(self):
+        """The exact failure mode of the old implementation."""
+        angles = [EX.angle_trunk_flexion(self._folded(d)) for d in (0, 20, 40, 60)]
+        self.assertGreater(max(angles) - min(angles), 50.0,
+                           "trunk flexion must vary with the fold, not return a constant")
+
+    def test_extension_is_negative(self):
+        """Leaning BACK past neutral must read negative, not positive."""
+        th = math.radians(20)
+        j = self._folded(0)
+        j[EX.SPINE_SHOULDER] = (0.0, 0.5 * math.cos(th), 2.0 + 0.5 * math.sin(th))
+        self.assertAlmostEqual(EX.angle_trunk_flexion(j), -20.0, places=3)
+
+    def test_uses_calibrated_neutral_when_available(self):
+        """A patient who starts slightly slouched should still read ~0 at rest."""
+        slouch = self._folded(12)
+        calib = EX.capture_calibration(slouch, "Right")
+        self.assertAlmostEqual(EX.angle_trunk_flexion(slouch, None, calib), 0.0, places=3)
+        # ...and a 45 deg fold from that slouched neutral reads as 33 deg of travel
+        self.assertAlmostEqual(
+            EX.angle_trunk_flexion(self._folded(45), None, calib), 33.0, places=3)
+
+    def test_missing_joints_returns_none(self):
+        self.assertIsNone(EX.angle_trunk_flexion({EX.SPINE_BASE: (0.0, 0.0, 2.0)}))
+
+    def test_registered_in_simulator_patterns(self):
+        """Sit-Up Booster was dead because this key was absent from SIM_PATTERNS."""
+        import kinect_reader
+        src = inspect.getsource(kinect_reader.JointFrameReader._simulator_loop)
+        self.assertIn('"Trunk Flexion (Sit-Up)"', src)
+        self.assertIn('"Free Movement"', src)
+
+
+class TestSideSelection(unittest.TestCase):
+    """Left / Right / Both must each measure the limb they claim to.
+
+    'Both' previously fell through to Right in _side_ids, in set_side and in
+    the simulator's limb patterns, so a bilateral session silently reported
+    right-side-only data. For a clinical tool that is a correctness bug, not a
+    cosmetic one.
+    """
+
+    @staticmethod
+    def _arms(left_deg, right_deg):
+        """Body with each elbow at a specified angle."""
+        j = {EX.SPINE_BASE: (0.0, 0.0, 2.0), EX.SPINE_SHOULDER: (0.0, 0.5, 2.0),
+             EX.SHOULDER_LEFT: (-0.2, 0.5, 2.0), EX.SHOULDER_RIGHT: (0.2, 0.5, 2.0)}
+        for sd, (S, E, W), xo, deg in (
+                ("Left", (EX.SHOULDER_LEFT, EX.ELBOW_LEFT, EX.WRIST_LEFT), -0.2, left_deg),
+                ("Right", (EX.SHOULDER_RIGHT, EX.ELBOW_RIGHT, EX.WRIST_RIGHT), 0.2, right_deg)):
+            el = (xo, 0.2, 2.0)
+            j[E] = el
+            th = math.radians(180.0 - deg)
+            j[W] = (xo, el[1] - 0.3 * math.cos(th), el[2] - 0.3 * math.sin(th))
+        return j
+
+    def test_left_and_right_measure_different_limbs(self):
+        j = self._arms(left_deg=90, right_deg=170)
+        self.assertAlmostEqual(EX.compute_angle("Elbow Flexion-Extension", j, "Left"), 90, delta=2)
+        self.assertAlmostEqual(EX.compute_angle("Elbow Flexion-Extension", j, "Right"), 170, delta=2)
+
+    def test_bilateral_reports_both_sides(self):
+        j = self._arms(left_deg=90, right_deg=170)
+        b = EX.compute_angle_bilateral("Elbow Flexion-Extension", j)
+        self.assertAlmostEqual(b["left"], 90, delta=2)
+        self.assertAlmostEqual(b["right"], 170, delta=2)
+        self.assertIsNotNone(b["symmetry"])
+
+    def test_bilateral_validates_on_the_limiting_side(self):
+        """Elbow flexion is a 'decrease' exercise, so the LARGER angle is the
+        limb that has travelled less. A rep must not count off the good arm."""
+        j = self._arms(left_deg=60, right_deg=170)     # right lags badly
+        b = EX.compute_angle_bilateral("Elbow Flexion-Extension", j)
+        self.assertEqual(b["limiting"], "Right")
+        self.assertAlmostEqual(b["used"], 170, delta=2)
+
+    def test_limiting_side_flips_for_increase_exercises(self):
+        """For an 'increase' exercise the SMALLER angle is the lagging limb."""
+        j = {EX.SPINE_BASE: (0, 0, 2), EX.SPINE_MID: (0, .25, 2),
+             EX.SPINE_SHOULDER: (0, .5, 2),
+             EX.SHOULDER_LEFT: (-.2, .5, 2), EX.SHOULDER_RIGHT: (.2, .5, 2),
+             EX.ELBOW_LEFT: (-.55, .5, 2),      # left arm well abducted
+             EX.ELBOW_RIGHT: (.25, .25, 2)}     # right barely lifted
+        b = EX.compute_angle_bilateral("Shoulder Abduction-Adduction", j)
+        self.assertEqual(b["limiting"], "Right")
+        self.assertLess(b["used"], b["left"])
+
+    def test_symmetry_is_1_when_sides_match(self):
+        b = EX.compute_angle_bilateral("Elbow Flexion-Extension",
+                                       self._arms(left_deg=120, right_deg=120))
+        self.assertAlmostEqual(b["symmetry"], 1.0, places=2)
+
+    def test_symmetry_drops_when_sides_differ(self):
+        b = EX.compute_angle_bilateral("Elbow Flexion-Extension",
+                                       self._arms(left_deg=90, right_deg=180))
+        self.assertLess(b["symmetry"], 0.6)
+
+    def test_one_untracked_limb_degrades_gracefully(self):
+        j = self._arms(left_deg=90, right_deg=170)
+        del j[EX.WRIST_LEFT]                       # left arm not tracked
+        b = EX.compute_angle_bilateral("Elbow Flexion-Extension", j)
+        self.assertIsNone(b["left"])
+        self.assertIsNotNone(b["right"])
+        self.assertEqual(b["limiting"], "Right")
+
+    def test_simulator_accepts_both(self):
+        """set_side('Both') was silently ignored, leaving the previous side."""
+        from kinect_reader import JointFrameReader
+        r = JointFrameReader(mode="simulated", exercise_name="Elbow Flexion-Extension")
+        r.set_side("Left")
+        r.set_side("Both")
+        self.assertEqual(r.side, "Both")
+
+    def test_simulator_patterns_expand_both(self):
+        import kinect_reader
+        src = inspect.getsource(kinect_reader.JointFrameReader._simulator_loop)
+        self.assertIn("anim_sides", src)
+        self.assertIn('["Right", "Left"] if side == "Both"', src)
+
+
+class TestSitToStand(unittest.TestCase):
+    """Chair rise — a functional transfer, not a sit-up."""
+
+    @staticmethod
+    def _legs(knee_deg, side="Right", other=None):
+        """Body with a given knee angle; `other` sets the opposite knee."""
+        j = {EX.SPINE_BASE: (0.0, 0.0, 2.0), EX.SPINE_SHOULDER: (0.0, 0.5, 2.0),
+             EX.SHOULDER_LEFT: (-0.2, 0.5, 2.0), EX.SHOULDER_RIGHT: (0.2, 0.5, 2.0)}
+        for sd, (H, K, A), xo in (("Right", (EX.HIP_RIGHT, EX.KNEE_RIGHT, EX.ANKLE_RIGHT), 0.1),
+                                  ("Left", (EX.HIP_LEFT, EX.KNEE_LEFT, EX.ANKLE_LEFT), -0.1)):
+            deg = knee_deg if sd == side else (other if other is not None else knee_deg)
+            th = math.radians(180.0 - deg)
+            kn = (xo, 0.0, 2.0)
+            j[K] = kn
+            j[H] = (xo, kn[1] + 0.45, kn[2])                       # thigh straight up
+            j[A] = (xo, kn[1] - 0.45 * math.cos(th), kn[2] + 0.45 * math.sin(th))
+        return j
+
+    def test_registered_as_an_exercise(self):
+        self.assertIn("Sit-to-Stand", EX.EXERCISES)
+        cfg = EX.EXERCISES["Sit-to-Stand"]
+        self.assertEqual(cfg["direction"], "increase")
+        self.assertGreater(cfg["default_target"], cfg["start_angle"])
+
+    def test_seated_reads_near_90_standing_near_180(self):
+        self.assertAlmostEqual(EX.angle_sit_to_stand(self._legs(90), "Right"), 90, delta=1)
+        self.assertAlmostEqual(EX.angle_sit_to_stand(self._legs(175), "Right"), 175, delta=1)
+
+    def test_angle_increases_as_the_patient_stands(self):
+        vals = [EX.angle_sit_to_stand(self._legs(d), "Right") for d in (90, 110, 140, 175)]
+        self.assertEqual(vals, sorted(vals), "knee angle must grow through the rise")
+
+    def test_missing_joints_returns_none(self):
+        self.assertIsNone(EX.angle_sit_to_stand({EX.HIP_RIGHT: (0, 0, 2)}, "Right"))
+
+    def test_phases_follow_the_movement(self):
+        calib = EX.capture_calibration(self._legs(90), "Right")
+        self.assertEqual(EX.sts_phase(self._legs(90), "Right", calib), "seated")
+        self.assertEqual(EX.sts_phase(self._legs(130), "Right", calib), "rising")
+        self.assertEqual(EX.sts_phase(self._legs(175), "Right", calib), "standing")
+
+    def test_lean_forward_phase_detected(self):
+        """Leaning the trunk forward while still seated is its own phase — it is
+        the momentum transfer, and skipping it is the classic compensation."""
+        calib = EX.capture_calibration(self._legs(90), "Right")
+        leaned = self._legs(90)
+        th = math.radians(30)
+        leaned[EX.SPINE_SHOULDER] = (0.0, 0.5 * math.cos(th), 2.0 - 0.5 * math.sin(th))
+        self.assertEqual(EX.sts_phase(leaned, "Right", calib), "lean forward")
+
+    def test_uneven_push_off_is_flagged(self):
+        bad = self._legs(160, side="Right", other=100)   # 60 deg apart
+        comp, msg = EX.comp_sit_to_stand(bad, "Right", None)
+        self.assertTrue(comp)
+        self.assertIn("leg", msg.lower())
+
+    def test_even_rise_is_not_flagged(self):
+        ok = self._legs(150, side="Right", other=150)
+        comp, _ = EX.comp_sit_to_stand(ok, "Right", None)
+        self.assertFalse(comp)
+
+    def test_reports_both_legs_and_the_trunk(self):
+        primary, supporting = EX.measurement_joint_names("Sit-to-Stand", "Right")
+        prim = {d for _s, d in primary}
+        supp = {d for _s, d in supporting}
+        self.assertEqual(prim, {"R.Hip", "R.Knee", "R.Ankle"})
+        # the opposite leg matters — asymmetric push-off is the key compensation
+        self.assertTrue({"L.Knee", "L.Ankle"} <= supp)
+
+    def test_registered_in_simulator(self):
+        import kinect_reader
+        src = inspect.getsource(kinect_reader.JointFrameReader._simulator_loop)
+        self.assertIn('"Sit-to-Stand"', src)
+        self.assertIn("sit_to_stand", src)
+
+
+class TestPostureGestures(unittest.TestCase):
+    """Full-body control scheme for the Endless Runner game."""
+
+    @staticmethod
+    def _body(lean_deg=0.0, dy=0.0, knee=180.0, scale=1.0):
+        th = math.radians(lean_deg)
+        L = 0.5 * scale
+        hip = (0.0, 0.0 + dy, 2.0)
+        ss = (hip[0] + L * math.sin(th), hip[1] + L * math.cos(th), hip[2])
+        j = {
+            EX.SPINE_BASE: hip, EX.SPINE_SHOULDER: ss,
+            EX.SHOULDER_LEFT: (ss[0] - 0.2 * scale, ss[1], ss[2]),
+            EX.SHOULDER_RIGHT: (ss[0] + 0.2 * scale, ss[1], ss[2]),
+            EX.HIP_LEFT: (hip[0] - 0.1 * scale, hip[1], hip[2]),
+            EX.HIP_RIGHT: (hip[0] + 0.1 * scale, hip[1], hip[2]),
+        }
+        a = math.radians(180.0 - knee)
+        for H, K, A in ((EX.HIP_LEFT, EX.KNEE_LEFT, EX.ANKLE_LEFT),
+                        (EX.HIP_RIGHT, EX.KNEE_RIGHT, EX.ANKLE_RIGHT)):
+            hp = j[H]
+            kn = (hp[0], hp[1] - 0.45 * scale, hp[2])
+            j[K] = kn
+            j[A] = (kn[0], kn[1] - 0.45 * scale * math.cos(a),
+                    kn[2] + 0.45 * scale * math.sin(a))
+        return j
+
+    def setUp(self):
+        self.calib = EX.capture_calibration(self._body(), "Right")
+
+    # ---- calibration baseline ----
+    def test_baseline_captured(self):
+        for key in ("torso_len", "hip_y", "knee_neutral"):
+            self.assertIn(key, self.calib)
+
+    # ---- lateral lean -> lane ----
+    def test_neutral_is_centre_lane(self):
+        g = EX.compute_posture_gestures(self._body(), self.calib)
+        self.assertEqual(g["lane"], 0)
+        self.assertAlmostEqual(g["lean"], 0.0, places=1)
+
+    def test_lean_right_is_positive_and_lane_1(self):
+        g = EX.compute_posture_gestures(self._body(lean_deg=20), self.calib)
+        self.assertGreater(g["lean"], 0, "leaning to the patient's right must read positive")
+        self.assertEqual(g["lane"], 1)
+
+    def test_lean_left_is_negative_and_lane_minus_1(self):
+        g = EX.compute_posture_gestures(self._body(lean_deg=-20), self.calib)
+        self.assertLess(g["lean"], 0)
+        self.assertEqual(g["lane"], -1)
+
+    def test_lane_hysteresis_holds_through_deadband(self):
+        """Inside the dead-band the previous lane is held, so the player does
+        not flicker between lanes while hovering on the threshold."""
+        held = EX.compute_posture_gestures(self._body(lean_deg=9), self.calib, {"lane": 1})
+        self.assertEqual(held["lane"], 1)
+        # coming back below the exit threshold re-centres
+        back = EX.compute_posture_gestures(self._body(lean_deg=5), self.calib, {"lane": 1})
+        self.assertEqual(back["lane"], 0)
+
+    def test_small_sway_does_not_change_lane(self):
+        for deg in (-6, -3, 0, 3, 6):
+            g = EX.compute_posture_gestures(self._body(lean_deg=deg), self.calib, {"lane": 0})
+            self.assertEqual(g["lane"], 0, f"{deg} deg of sway should not steer")
+
+    # ---- jump / crouch ----
+    def test_jump_on_hip_rise(self):
+        self.assertTrue(EX.compute_posture_gestures(self._body(dy=0.10), self.calib)["jump"])
+
+    def test_no_jump_when_standing(self):
+        self.assertFalse(EX.compute_posture_gestures(self._body(), self.calib)["jump"])
+
+    def test_crouch_on_hip_drop(self):
+        self.assertTrue(EX.compute_posture_gestures(self._body(dy=-0.12), self.calib)["crouch"])
+
+    def test_crouch_on_knee_bend_alone(self):
+        """A patient with limited squat depth still registers via the knees."""
+        g = EX.compute_posture_gestures(self._body(knee=120), self.calib)
+        self.assertTrue(g["crouch"])
+        self.assertAlmostEqual(g["knee"], 120.0, places=0)
+
+    def test_jump_and_crouch_are_mutually_exclusive(self):
+        g = EX.compute_posture_gestures(self._body(dy=0.12, knee=120), self.calib)
+        self.assertTrue(g["jump"])
+        self.assertFalse(g["crouch"], "rising must win over the knee-bend crouch test")
+
+    def test_lean_and_jump_combine(self):
+        g = EX.compute_posture_gestures(self._body(lean_deg=20, dy=0.10), self.calib)
+        self.assertEqual(g["lane"], 1)
+        self.assertTrue(g["jump"])
+
+    # ---- robustness ----
+    def test_stature_independent(self):
+        """Thresholds are torso-normalized, so a child triggers on a
+        proportionally equal movement, not an absolute one."""
+        small = EX.capture_calibration(self._body(scale=0.6), "Right")
+        self.assertLess(small["torso_len"], self.calib["torso_len"])
+        g = EX.compute_posture_gestures(self._body(dy=0.06, scale=0.6), small)
+        self.assertTrue(g["jump"], "child jumping 20% of torso length must register")
+
+    def test_measured_relative_to_calibrated_neutral(self):
+        """A patient who habitually stands leaning still starts centred."""
+        slouched = self._body(lean_deg=10)
+        cal = EX.capture_calibration(slouched, "Right")
+        g = EX.compute_posture_gestures(slouched, cal)
+        self.assertEqual(g["lane"], 0)
+        self.assertAlmostEqual(g["lean"], 0.0, places=1)
+
+    def test_untracked_is_safe(self):
+        for joints in ({}, {EX.SPINE_BASE: (0.0, 0.0, 2.0)}):
+            g = EX.compute_posture_gestures(joints, self.calib)
+            self.assertFalse(g["tracked"])
+            self.assertEqual(g["lane"], 0)
+            self.assertFalse(g["jump"])
+            self.assertFalse(g["crouch"])
+
+    def test_registered_in_simulator_patterns(self):
+        import kinect_reader
+        src = inspect.getsource(kinect_reader.JointFrameReader._simulator_loop)
+        self.assertIn('"Endless Runner"', src)
+        self.assertIn('endless_runner', src)
+
+    def test_runner_is_a_detectorless_session(self):
+        import game_server
+        self.assertIn("Endless Runner", game_server.FREE_MOVEMENT_EXERCISES)
 
 
 if __name__ == '__main__':

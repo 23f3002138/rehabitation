@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Clinical Progress Report</title>
+<style>
+  :root{ --ink:#12202f; --muted:#5b6b7c; --line:#e3e9f0; --brand:#0e7490;
+         --good:#158a4f; --warn:#b7791f; --bad:#c02b3a; }
+  *{box-sizing:border-box}
+  body{margin:0;background:#eef2f6;color:var(--ink);font-family:"Segoe UI",system-ui,sans-serif}
+  .bar{position:sticky;top:0;display:flex;gap:12px;align-items:center;padding:12px 20px;
+       background:#fff;border-bottom:1px solid var(--line);z-index:10}
+  .bar h1{font-size:16px;margin:0;font-weight:800}
+  .bar .sp{flex:1}
+  select,button{font-family:inherit;font-size:14px}
+  select{padding:7px 10px;border:1px solid #c7d2dd;border-radius:8px}
+  .btn{border:0;border-radius:8px;padding:8px 13px;font-weight:700;cursor:pointer}
+  .btn-p{background:var(--brand);color:#fff}.btn-g{background:#eaf0f5;color:var(--ink)}
+  .sheet{max-width:940px;margin:20px auto;background:#fff;border:1px solid var(--line);
+         border-radius:12px;padding:30px 34px}
+  .rep-head{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid var(--brand);padding-bottom:14px;margin-bottom:6px}
+  .rep-head h2{margin:0;font-size:22px}
+  .rep-head .meta{color:var(--muted);font-size:13px;text-align:right}
+  .overall{background:#f3f8fb;border:1px solid #dcebf2;border-radius:10px;padding:12px 14px;margin:16px 0;font-size:14px}
+  .ex{border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin:14px 0}
+  .ex h3{margin:0 0 2px;font-size:17px;display:flex;align-items:center;gap:10px}
+  .badge{font-size:11px;font-weight:800;padding:3px 9px;border-radius:999px;text-transform:uppercase;letter-spacing:.4px}
+  .b-improving{background:#e5f5ec;color:var(--good)} .b-stable{background:#fdf3e2;color:var(--warn)} .b-declining{background:#fdeaec;color:var(--bad)}
+  .side{color:var(--muted);font-size:12px;font-weight:600}
+  .chips{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}
+  .chip{background:#f6f9fc;border:1px solid var(--line);border-radius:9px;padding:7px 11px;min-width:92px}
+  .chip .k{font-size:10.5px;color:var(--muted);letter-spacing:.3px}
+  .chip .v{font-size:18px;font-weight:800}
+  .normbar{height:8px;background:#e9eef3;border-radius:5px;overflow:hidden;margin-top:6px}
+  .normbar > i{display:block;height:100%;background:var(--brand)}
+  .interp{font-size:13.5px;line-height:1.5;margin-top:10px}
+  .foot{color:var(--muted);font-size:12px;margin-top:18px;border-top:1px solid var(--line);padding-top:10px}
+  svg.spark{display:block;margin-top:6px}
+  @media print{
+    body{background:#fff} .bar{display:none} .sheet{border:0;margin:0;max-width:none;border-radius:0}
+  }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <h1>📄 Clinical Progress Report</h1>
+    <label style="color:#5b6b7c">Patient</label>
+    <select id="patient"></select>
+    <div class="sp"></div>
+    <button class="btn btn-g" id="csv">⬇ CSV</button>
+    <button class="btn btn-p" id="print">🖨 Print / Save PDF</button>
+    <a class="btn btn-g" href="/">← App</a>
+  </div>
+  <div class="sheet" id="sheet"><p style="color:#5b6b7c">Select a patient to generate the report.</p></div>
+  <script src="report.js"></script>
+</body>
+</html>

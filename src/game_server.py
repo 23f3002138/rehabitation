@@ -40,6 +40,8 @@ from kinect_reader import JointFrameReader, KINECT_AVAILABLE
 from exercise_detector import ExerciseDetector
 from database import RehabDatabase
 import exercises as EX
+import report as REPORT
+import session_report as SESSION_REPORT
 
 PORT = 8765
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -57,6 +59,100 @@ JOINT_ORDER = [  # fixed sequence for the coordinate stream/log (full 25-joint s
 ]
 
 MAX_LOG_ROWS = 480000  # ~10 min of 25 joints at 30 fps
+
+# ---------------------------------------------------------------------------
+# Stale-process detection
+#
+# Python loads a module once and never re-reads it. Editing a .py while the
+# server is running therefore changes NOTHING until it is restarted — but the
+# browser DOES pick up edited .js on reload, so the page races ahead of the
+# engine and you get baffling errors like "Unknown exercise: <a game you can
+# clearly see on screen>".
+#
+# We fingerprint the source files at import time and re-stat them on request,
+# so the server can tell you itself that it is out of date.
+# ---------------------------------------------------------------------------
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+_WATCHED = ("game_server.py", "exercises.py", "kinect_reader.py",
+            "exercise_detector.py", "session_report.py", "report.py",
+            "database.py")
+
+
+def _source_fingerprint():
+    """{filename: sha1-of-contents} for the engine's own source files.
+
+    Hashing the CONTENT rather than the mtime matters: editors rewrite files
+    on save even when nothing changed, and a "restart me" banner that fires on
+    a no-op save is one the user learns to dismiss without reading.
+    """
+    import hashlib
+    fp = {}
+    for n in _WATCHED:
+        p = os.path.join(_SRC_DIR, n)
+        try:
+            with open(p, "rb") as f:
+                fp[n] = hashlib.sha1(f.read()).hexdigest()[:12]
+        except OSError:
+            fp[n] = None
+    return fp
+
+
+# Captured once, at the moment this module was actually loaded into memory.
+_LOADED_FINGERPRINT = _source_fingerprint()
+_STARTED_AT = time.time()
+
+
+def staleness():
+    """Which source files have changed on disk since the server loaded them."""
+    now = _source_fingerprint()
+    changed = [n for n in _WATCHED if now.get(n) != _LOADED_FINGERPRINT.get(n)]
+    return {
+        "stale": bool(changed),
+        "changed_files": changed,
+        "started_at": _STARTED_AT,
+        "uptime_s": round(time.time() - _STARTED_AT, 1),
+        # Everything this build can actually run, so the client can check
+        # feature-by-feature rather than guessing from a version string.
+        "exercises": list(EX.EXERCISES.keys()),
+        "free_movement": list(FREE_MOVEMENT_EXERCISES),
+        "features": {
+            "session_report": hasattr(SESSION_REPORT, "build"),
+            "posture_gestures": hasattr(EX, "compute_posture_gestures"),
+            "measurement_joints": hasattr(EX, "measurement_joints"),
+        },
+    }
+
+# Whole-body game sessions that run WITHOUT a rep detector. Every joint is
+# still logged and clinical motion metrics are computed on stop; there is just
+# no single joint angle to validate repetitions against.
+FREE_MOVEMENT_EXERCISES = ("Free Movement", "Endless Runner")
+
+# --- Difficulty (Slow / Medium / High) scales the prescribed ROM target ---
+DIFFICULTY_FACTOR = {"slow": 0.70, "medium": 1.0, "high": 1.15}
+DIFFICULTY_ALIAS = {"easy": "slow", "normal": "medium", "hard": "high"}
+# Normative active ROM ceilings (AAOS) so "High" never asks beyond physiology.
+NORMATIVE_ROM = {
+    "Elbow Flexion-Extension": 150, "Knee Flexion-Extension": 135,
+    "Shoulder Flexion-Extension": 180, "Shoulder Abduction-Adduction": 180,
+    "Hip Flexion-Extension": 120, "Hip Abduction-Adduction": 45,
+    "Hip Internal-External Rotation": 45, "Neck Flexion-Extension": 45,
+    "Neck Lateral Flexion": 45, "Neck Rotation": 60,
+    "Trunk Flexion (Sit-Up)": 90,
+    # Full knee extension when standing tall.
+    "Sit-to-Stand": 180,
+}
+
+
+def scale_target(exercise, base_target, difficulty):
+    """Scale the prescribed target by difficulty, clamped to the joint norm."""
+    diff = DIFFICULTY_ALIAS.get((difficulty or "medium").strip().lower(),
+                                (difficulty or "medium").strip().lower())
+    factor = DIFFICULTY_FACTOR.get(diff, 1.0)
+    eff = float(base_target) * factor
+    cap = NORMATIVE_ROM.get(exercise)
+    if cap:
+        eff = min(eff, cap)
+    return round(eff, 1), diff
 
 
 # rehax message-bus hub location (host:port). Override with REHAX_HUB.
@@ -167,7 +263,7 @@ class Engine:
     """Headless clinical engine: sensor -> gates -> detector -> stream/state."""
 
     def __init__(self):
-        self.db = RehabDatabase(os.path.join(ROOT, "rehab_system.db"))
+        self.db = RehabDatabase(os.environ.get("REHAB_DB", os.path.join(ROOT, "rehab_system.db")))
         # Default to the Simulator so the app works with no hardware.
         # Tomorrow, either pick "Kinect V2" from the top-right dropdown,
         # or launch with:  set REHAB_SOURCE=kinect && python src/game_server.py
@@ -196,9 +292,13 @@ class Engine:
         self.patient_id = None
         self.calib = None
         self.calib_frames = 0
+        self.gestures = None      # last posture-gesture reading (lane hysteresis)
+        self.bilateral = None     # per-side angles when side == "Both"
         self.monitor = None
         self.session_t0 = None
+        self.difficulty = "medium"
         self.joint_log = []
+        self.frame_log = []       # per-frame clinical record (angle, rep, phase)
         self.last_summary = None
 
         threading.Thread(target=self._loop, daemon=True).start()
@@ -233,7 +333,17 @@ class Engine:
                                  round(x, 4), round(y, 4), round(z, 4)))
 
                 if self.detector:
-                    angle = EX.compute_angle(self.exercise, joints, self.side, self.calib)
+                    # Bilateral sessions measure BOTH limbs and validate on the
+                    # limiting one, so a rep only counts when both sides made
+                    # it. Single-side sessions take that side directly.
+                    if self.side == "Both":
+                        self.bilateral = EX.compute_angle_bilateral(
+                            self.exercise, joints, self.calib)
+                        angle = self.bilateral["used"]
+                    else:
+                        self.bilateral = None
+                        angle = EX.compute_angle(self.exercise, joints,
+                                                 self.side, self.calib)
                     if angle is None:
                         miss = EX.missing_joints(self.exercise, joints, self.side)
                         warning = ("Not tracked: " + ", ".join(miss)) if miss \
@@ -264,6 +374,39 @@ class Engine:
                                            "n": self.detector.discarded_count})
                         prev_reps = self.detector.rep_count
                         prev_discarded = self.detector.discarded_count
+                # ---- per-frame clinical record -------------------------
+                # The angle is computed every frame but was never stored, so
+                # no report could ever plot the movement. This is the trace
+                # the clinical report is built from: one row per frame, keyed
+                # by the same timestamp as the coordinate log.
+                if self.running and len(self.frame_log) < MAX_LOG_ROWS:
+                    req = EX.required_joints(self.exercise or "", self.side)
+                    self.frame_log.append({
+                        "seq": self.seq,
+                        "t": round(time.time() - self.session_t0, 3),
+                        "angle": None if angle is None else round(angle, 2),
+                        "reps": self.detector.rep_count if self.detector else 0,
+                        "state": self.detector.state if self.detector else "FREE",
+                        "warning": warning or "",
+                        "compensated": bool(warning) and self.detector is not None,
+                        # tracking quality: how many of THIS exercise's joints
+                        # were actually visible on this frame
+                        "req_tracked": sum(1 for j in req if j in joints),
+                        "req_total": len(req),
+                        "n_joints": len(joints),
+                        # Whole-body sessions have no joint angle, so carry the
+                        # posture gestures instead — they are what those games
+                        # actually measure and what their report is built from.
+                        # per-side angles so a bilateral session's report can
+                        # show left vs right rather than one merged number
+                        "angleLeft": (self.bilateral or {}).get("left"),
+                        "angleRight": (self.bilateral or {}).get("right"),
+                        "symmetry": (self.bilateral or {}).get("symmetry"),
+                        "lean": (self.gestures or {}).get("lean"),
+                        "jump": bool((self.gestures or {}).get("jump")),
+                        "crouch": bool((self.gestures or {}).get("crouch")),
+                        "lane": (self.gestures or {}).get("lane", 0),
+                    })
             else:
                 prev_reps = prev_discarded = 0
 
@@ -276,6 +419,12 @@ class Engine:
 
             det = self.detector
             cfg = EX.EXERCISES.get(self.exercise or "", {})
+            hand_l = EX.compute_hand_grasp(joints, "Left")
+            hand_r = EX.compute_hand_grasp(joints, "Right")
+            # Full-body posture gestures (lean -> lane, hip rise -> jump,
+            # hip drop / knee bend -> crouch) for the endless-runner game.
+            # Threaded frame-to-frame so lane changes get hysteresis.
+            self.gestures = EX.compute_posture_gestures(joints, self.calib, self.gestures)
             pkt = {
                 "seq": self.seq,
                 "t": round(time.time() - (self.session_t0 or time.time()), 3),
@@ -288,6 +437,21 @@ class Engine:
                 "direction": cfg.get("direction"),
                 "startAngle": cfg.get("start_angle"),
                 "joints": named,
+                "handState": {
+                    "left": hand_l["state"],
+                    "right": hand_r["state"],
+                    "distLeft": hand_l["distance"],
+                    "distRight": hand_r["distance"]
+                },
+                "gestures": self.gestures,
+                # Per-side angles for bilateral sessions. `angle` above is the
+                # LIMITING side, which is what reps are validated against.
+                "bilateral": self.bilateral,
+                # Named phase of a chair rise (seated / lean forward / rising /
+                # standing). Computed by the engine so the game does not have
+                # to re-derive it from the raw angle.
+                "phase": (EX.sts_phase(joints, self.side, self.calib)
+                          if self.exercise == "Sit-to-Stand" and joints else None),
                 "angle": None if angle is None else round(angle, 2),
                 "warning": warning,
                 "events": events,
@@ -313,20 +477,27 @@ class Engine:
             time.sleep(max(0.0, (1.0 / 30.0) - (time.time() - t0)))
 
     # ------------------------------------------------------------------
-    def start_session(self, exercise, side, target, patient_id):
-        if exercise == "Free Movement":
+    def start_session(self, exercise, side, target, patient_id, difficulty=None):
+        if exercise in FREE_MOVEMENT_EXERCISES:
             # Arcade / whole-body game session: no rep detector, but every
             # joint is logged and clinical motion metrics are computed on stop.
-            self.exercise = "Free Movement"
+            self.exercise = exercise
             self.side = side or "Right"
             self.target = 0.0
+            self.difficulty = DIFFICULTY_ALIAS.get((difficulty or "medium").lower(), (difficulty or "medium").lower())
             self.detector = None
             self.monitor = None
+            # Drive the simulator too: without this the synthetic skeleton falls
+            # through to the "rest" pattern and stands perfectly still, which
+            # makes every free-movement game untestable without real hardware.
+            self.reader.set_exercise(exercise)
+            self.reader.set_side(self.side)
         elif exercise in EX.EXERCISES:
             cfg = EX.EXERCISES[exercise]
             self.exercise = exercise
-            self.side = side if cfg["uses_side"] else "Right"
-            self.target = float(target or cfg["default_target"])
+            self.side = side if (side in ("Right", "Left", "Both")) else ("Right" if cfg["uses_side"] else "Right")
+            base = float(target or cfg["default_target"])
+            self.target, self.difficulty = scale_target(exercise, base, difficulty)
             self.detector = ExerciseDetector(exercise, target_angle=self.target)
             self.monitor = EX.HingeStillnessMonitor.for_exercise(exercise)
             self.reader.set_exercise(exercise)
@@ -336,10 +507,13 @@ class Engine:
         self.patient_id = patient_id
         self.calib = None
         self.calib_frames = 0
+        self.gestures = None      # last posture-gesture reading (lane hysteresis)
+        self.bilateral = None     # per-side angles when side == "Both"
         self.joint_log = []
+        self.frame_log = []       # per-frame clinical record (angle, rep, phase)
         self.session_t0 = time.time()
         self.running = True
-        return {"ok": True, "target": self.target}
+        return {"ok": True, "target": self.target, "difficulty": self.difficulty}
 
     # ------------------------------------------------------------------
     def _motion_metrics(self):
@@ -421,7 +595,9 @@ class Engine:
             hits = int(gm.get("hits", 0))
             acc = float(gm.get("accuracy", 0.0))
             summary = {
-                "exercise_name": "Free Movement",
+                # Keep the real game's exercise name so the session history
+                # distinguishes an Endless Runner run from a balloon session.
+                "exercise_name": self.exercise or "Free Movement",
                 "reps_count": hits,
                 "max_angle": 0.0, "min_angle": 0.0, "rom": 0.0,
                 "avg_duration": 0.0,
@@ -447,6 +623,34 @@ class Engine:
             w.writerow(["frame_seq", "time_s", "joint", "x_m", "y_m", "z_m"])
             w.writerows(self.joint_log)
         summary["joints_csv"] = os.path.basename(joints_csv)
+
+        # ---- clinical session report (the doctor-facing artifact) ----------
+        # Built from the per-frame angle trace + only the joints that actually
+        # measure this exercise. Written alongside the raw log, which stays as
+        # the full-fidelity source data.
+        try:
+            patient_name = ""
+            if self.patient_id:
+                for p in self.db.get_all_patients():
+                    if p["patient_id"] == self.patient_id:
+                        patient_name = f"{p['first_name']} {p['last_name']}"
+                        break
+            built = SESSION_REPORT.build(
+                session={"exercise": self.exercise, "side": self.side,
+                         "target": self.target, "patient": patient_name,
+                         "difficulty": self.difficulty,
+                         "date_time": datetime.now().strftime("%Y-%m-%d %H:%M")},
+                frame_log=self.frame_log,
+                joint_log=self.joint_log,
+                rep_history=(self.detector.rep_history if self.detector else []),
+                reports_dir=REPORTS_DIR, stamp=stamp)
+            summary["session_report_html"] = built["html"]
+            summary["exercise_csv"] = built["csv"]
+        except Exception:
+            # A report failure must never lose the session data itself.
+            traceback.print_exc()
+            summary["session_report_html"] = None
+            summary["exercise_csv"] = None
 
         # Session summary report
         report_csv = os.path.join(REPORTS_DIR, f"session_{stamp}.csv")
@@ -499,13 +703,19 @@ class Engine:
                 min_angle=summary["min_angle"],
                 avg_duration=summary["avg_duration"],
                 success_rate=summary["success_rate"],
-                notes=f"Side: {self.side} | Game: {game_name or '-'} | Score: {summary['score']}",
+                notes=(f"Side: {self.side} | Game: {game_name or '-'} | "
+                       f"Score: {summary['score']}"
+                       + (f" | Report: {summary['session_report_html']}"
+                          if summary.get("session_report_html") else "")),
                 raw_angles=summary["raw_trajectory"],
                 rom=summary["rom"],
                 peak_velocity=summary["peak_velocity"],
                 peak_acceleration=summary["peak_acceleration"],
                 smoothness=summary["smoothness"],
                 compensated_reps=summary["compensated_reps"],
+                difficulty=getattr(self, "difficulty", "medium"),
+                side=self.side,
+                target_angle=self.target,
             )
 
         summary.pop("raw_trajectory", None)
@@ -543,12 +753,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._stream()
         if path == "/api/sources":
             return self._json({"sources": TOPIC_MONITOR.get_active_sources()})
+        if path == "/api/version":
+            return self._json(staleness())
+
         if path == "/api/exercises":
-            return self._json([
+            items = [
                 {"name": n, "target": c["default_target"], "start": c["start_angle"],
                  "direction": c["direction"], "usesSide": c["uses_side"],
                  "family": c["family"]}
-                for n, c in EX.EXERCISES.items()])
+                for n, c in EX.EXERCISES.items()]
+            # Whole-body game sessions are legitimate exercise names for
+            # /api/session even though they have no angle model. Publishing
+            # them lets the client verify up-front that this server build
+            # actually supports the game the user just clicked, instead of
+            # discovering it only after the countdown.
+            items += [
+                {"name": n, "target": 0.0, "start": 0.0, "direction": None,
+                 "usesSide": False, "family": "Free Movement"}
+                for n in FREE_MOVEMENT_EXERCISES]
+            return self._json(items)
         if path == "/api/patients":
             return self._json(ENGINE.db.get_all_patients())
         if path == "/api/sessions":
@@ -559,6 +782,66 @@ class Handler(BaseHTTPRequestHandler):
                     out.append(s)
             out.sort(key=lambda s: s["date_time"], reverse=True)
             return self._json(out[:40])
+
+        if path.startswith("/api/report/"):
+            rest = path[len("/api/report/"):].strip("/")
+            as_csv = rest.endswith("/csv")
+            pid_str = rest[:-4].strip("/") if as_csv else rest
+            try:
+                pid = int(pid_str)
+            except ValueError:
+                return self._json({"error": "bad patient id"}, 400)
+            rep = REPORT.build_patient_report(ENGINE.db, pid)
+            if as_csv:
+                body = REPORT.report_to_csv(rep).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv")
+                self.send_header("Content-Disposition", f'attachment; filename="report_{pid}.csv"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            return self._json(rep)
+
+        # Generated session reports + their CSVs live outside WEB_DIR, so they
+        # get their own route. Path is sanitised to a bare filename so this can
+        # never be walked out of the reports directory.
+        if path.startswith("/reports/"):
+            name = os.path.basename(path[len("/reports/"):])
+            fp = os.path.join(REPORTS_DIR, name)
+            if not name or not os.path.isfile(fp):
+                return self._json({"error": "report not found"}, 404)
+            ctype = ("text/html; charset=utf-8" if name.endswith(".html")
+                     else "text/csv" if name.endswith(".csv")
+                     else "application/octet-stream")
+            with open(fp, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            if name.endswith(".csv"):
+                self.send_header("Content-Disposition",
+                                 f'attachment; filename="{name}"')
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        # List of generated per-session reports, newest first.
+        if path == "/api/session-reports":
+            out = []
+            if os.path.isdir(REPORTS_DIR):
+                for n in os.listdir(REPORTS_DIR):
+                    if n.startswith("report_") and n.endswith(".html"):
+                        stamp = n[len("report_"):-len(".html")]
+                        csv_name = f"exercise_{stamp}.csv"
+                        out.append({
+                            "stamp": stamp, "html": n,
+                            "csv": csv_name if os.path.isfile(
+                                os.path.join(REPORTS_DIR, csv_name)) else None,
+                            "mtime": os.path.getmtime(os.path.join(REPORTS_DIR, n)),
+                        })
+            out.sort(key=lambda r: r["mtime"], reverse=True)
+            return self._json(out[:60])
 
         # static files
         if path == "/":
@@ -617,7 +900,7 @@ class Handler(BaseHTTPRequestHandler):
             if action == "start":
                 return self._json(ENGINE.start_session(
                     data.get("exercise"), data.get("side", "Right"),
-                    data.get("target"), data.get("patientId")))
+                    data.get("target"), data.get("patientId"), data.get("difficulty")))
             if action == "stop":
                 return self._json(ENGINE.stop_session(
                     data.get("game", ""), data.get("score"),
@@ -682,6 +965,15 @@ def main():
     url = f"http://localhost:{PORT}"
     print(f"Kinect Rehabilitation Web App running at {url}")
     print(f"Bus endpoint: {HUB_HOST}:{HUB_PORT}")
+    # Make it obvious what this process actually loaded. Editing a .py while
+    # the server runs changes nothing until restart, and that has caused
+    # confusing "Unknown exercise" errors for games visible on screen.
+    v = staleness()
+    print(f"Loaded {len(v['exercises'])} exercises "
+          f"+ {len(v['free_movement'])} whole-body modes "
+          f"({', '.join(v['free_movement'])})")
+    print("Features: " + ", ".join(k for k, on in v["features"].items() if on))
+    print("NOTE: restart this process after editing anything in src/.")
     try:
         webbrowser.open(url)
     except Exception:
