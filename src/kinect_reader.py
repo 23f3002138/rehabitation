@@ -53,7 +53,15 @@ class JointFrameReader:
         # Person lock-on and joint smoothing state
         self.locked_tracking_id = None
         self.lost_frames_count = 0
-        self.max_lost_frames = 15          # ~0.5s grace period for short occlusions
+        # Whole-body loss grace. 15 frames (~0.5 s) was short enough that a
+        # normal turn or a passing occlusion dropped the lock and reset the
+        # session; 45 (~1.5 s) rides those out.
+        self.max_lost_frames = 45
+        # Per-joint dropout tolerance (frames at ~30 fps).
+        self.HOLD_FRAMES = 10              # ~0.33 s for any joint
+        self.PRIORITY_HOLD_FRAMES = 30     # ~1.0 s for the exercise's own joints
+        self.joint_missing_frames = {}
+        self.priority_joints = set()
         self.smoothed_joints = {}
         self.smoothed_orientations = {}
         self.enable_smoothing = True
@@ -91,8 +99,15 @@ class JointFrameReader:
             23: "HandTipRight",
             24: "ThumbRight",
         }
-        # Special key for Head JointOrientation quaternion (w, x, y, z)
-        self.HEAD_QUAT_KEY = -1
+        # Special negative keys carry non-positional data alongside the joints.
+        self.HEAD_QUAT_KEY = -1    # Head orientation quaternion (w, x, y, z)
+        self.NECK_QUAT_KEY = -2    # Neck orientation (Head is zero on Kinect V2)
+        self.SPINE_QUAT_KEY = -5   # SpineShoulder orientation, last-resort yaw
+        # Kinect's own hand classifier: (HandState, confidence)
+        self.HAND_STATE_LEFT = -3
+        self.HAND_STATE_RIGHT = -4
+        # Per-joint TrackingState from the most recent frame
+        self.latest_tracking_states = {}
 
     def set_exercise(self, exercise_name):
         """Set active exercise for simulator movement generation."""
@@ -172,6 +187,16 @@ class JointFrameReader:
         with self.lock:
             return self.latest_joints.copy(), self.latest_frame, self.status
 
+    def get_tracking_states(self):
+        """{joint_id: TrackingState} for the latest frame.
+
+        2 = Tracked (measured), 1 = Inferred (guessed by the SDK), absent =
+        NotTracked. Inferred joints were previously indistinguishable from
+        measured ones, so guessed positions silently drove clinical angles.
+        """
+        with self.lock:
+            return dict(self.latest_tracking_states)
+
     def _release_resources(self):
         """Closes sensor references and camera streams."""
         if self.kinect:
@@ -213,19 +238,44 @@ class JointFrameReader:
                     self.lost_frames_count = 0
                     return b
 
-        # 2. Otherwise pick closest body to camera (min SpineBase depth z)
-        best_body = None
-        best_dist = float("inf")
-        for b in active_bodies:
+        # 2. Otherwise pick the body CLOSEST to the sensor — the patient stands
+        #    in front; anyone else in the room is further away.
+        #
+        #    SpineBase is index 0 in the Kinect joint enumeration. The literal
+        #    is used rather than PyKinectV2.JointType_SpineBase on purpose: the
+        #    symbol only exists when pykinect2 imported successfully, and the
+        #    previous code wrapped the lookup in a bare `except` that fell back
+        #    to "whichever body came first". That fallback is dangerous — a
+        #    single unexpected exception silently locks tracking onto a
+        #    BYSTANDER instead of the patient, and the session then records
+        #    someone else's movement with no indication anything is wrong.
+        SPINE_BASE_INDEX = 0
+
+        def depth_of(body):
+            """Distance from the sensor, or None if it cannot be determined."""
             try:
-                sp = b.joints[PyKinectV2.JointType_SpineBase].Position
-                dist = math.sqrt(sp.x * sp.x + sp.y * sp.y + sp.z * sp.z)
-                if dist < best_dist:
-                    best_dist = dist
-                    best_body = b
+                sp = body.joints[SPINE_BASE_INDEX].Position
+                return math.sqrt(sp.x * sp.x + sp.y * sp.y + sp.z * sp.z)
             except Exception:
-                if best_body is None:
-                    best_body = b
+                return None
+
+        measured = [(d, b) for b in active_bodies
+                    for d in (depth_of(b),) if d is not None]
+
+        if measured:
+            best_dist, best_body = min(measured, key=lambda pair: pair[0])
+        elif len(active_bodies) == 1:
+            # Only one candidate, so there is no ambiguity to get wrong.
+            best_body = active_bodies[0]
+        else:
+            # Several bodies and no usable depth for any of them: refuse to
+            # guess. Picking arbitrarily risks attributing a whole session to
+            # the wrong person, which is worse than reporting no tracking.
+            with self.lock:
+                self.status = ("Multiple people detected but depth is "
+                               "unavailable — cannot identify the patient. "
+                               "Ensure only the patient is in view.")
+            return None
 
         if best_body is not None:
             self.locked_tracking_id = getattr(best_body, "tracking_id", None)
@@ -266,12 +316,46 @@ class JointFrameReader:
             else:
                 self.smoothed_joints[j_id] = raw_pos
 
-        # Remove joints that are no longer tracked
+        # ---- HOLD joints through brief dropouts --------------------------
+        #
+        # Previously a joint was deleted the instant it missed a single frame.
+        # The Kinect flickers individual joints constantly — occlusion, fast
+        # motion, the edge of the depth frustum — and because compute_angle()
+        # needs EVERY required joint, one dropped frame on any of them aborted
+        # the measurement and the app reported "not tracked" while the patient
+        # was standing right there exercising.
+        #
+        # A joint now keeps its last known position for a short window. The
+        # joints the ACTIVE EXERCISE depends on get a longer window, because
+        # losing those is what actually breaks the session.
         for j_id in list(self.smoothed_joints.keys()):
-            if j_id not in raw_joints:
+            if j_id in raw_joints:
+                self.joint_missing_frames[j_id] = 0
+                continue
+            missed = self.joint_missing_frames.get(j_id, 0) + 1
+            self.joint_missing_frames[j_id] = missed
+            limit = (self.PRIORITY_HOLD_FRAMES
+                     if j_id in self.priority_joints else self.HOLD_FRAMES)
+            if missed > limit:
                 del self.smoothed_joints[j_id]
+                self.joint_missing_frames.pop(j_id, None)
 
         return self.smoothed_joints.copy()
+
+    def held_joints(self):
+        """Joint ids currently being held from a previous frame rather than
+        measured this frame — so the report can distinguish them."""
+        return {j for j, n in self.joint_missing_frames.items() if n > 0}
+
+    def set_priority_joints(self, joint_ids):
+        """Joints the active exercise depends on.
+
+        These get a longer hold window: a dropout on the limb being measured
+        is what ends a session, whereas a flicker on an unrelated joint should
+        never have mattered in the first place.
+        """
+        with self.lock:
+            self.priority_joints = set(joint_ids or ())
 
     def _apply_orientation_smoothing(self, key, raw_q):
         """Applies EMA smoothing to quaternions (w, x, y, z) with antipodal sign alignment."""
@@ -401,21 +485,47 @@ class JointFrameReader:
                             temp_joints = self._apply_joint_smoothing(temp_joints, tracking_states)
 
                             # Joint orientation quaternions for the neck exercises.
-                            # Kinect V2 reports ZERO for the Head (leaf) joint, so the
-                            # Neck orientation is captured as well and used as fallback.
+                            # Kinect V2 reports ZERO for the Head (leaf) joint, so
+                            # Neck — and SpineShoulder as a last resort — are also
+                            # captured. Without at least one of these, Neck Rotation
+                            # (Owl Watch) has nothing to measure and the game is dead.
                             try:
                                 orientations = tracked_body.joint_orientations
-                                head_or = orientations[PyKinectV2.JointType_Head].Orientation
-                                temp_joints[self.HEAD_QUAT_KEY] = self._apply_orientation_smoothing(
-                                    self.HEAD_QUAT_KEY, (head_or.w, head_or.x, head_or.y, head_or.z))
-                                neck_or = orientations[PyKinectV2.JointType_Neck].Orientation
-                                temp_joints[-2] = self._apply_orientation_smoothing(
-                                    -2, (neck_or.w, neck_or.x, neck_or.y, neck_or.z))
+                                for key, jt in ((self.HEAD_QUAT_KEY, PyKinectV2.JointType_Head),
+                                                (self.NECK_QUAT_KEY, PyKinectV2.JointType_Neck),
+                                                (self.SPINE_QUAT_KEY, PyKinectV2.JointType_SpineShoulder)):
+                                    o = orientations[jt].Orientation
+                                    q = (o.w, o.x, o.y, o.z)
+                                    # Skip degenerate/zero quaternions rather than
+                                    # storing them — a zero quaternion looks present
+                                    # but carries no orientation.
+                                    if (q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]) > 0.25:
+                                        temp_joints[key] = self._apply_orientation_smoothing(key, q)
+                            except Exception:
+                                pass
+
+                            # ---- HAND STATE ------------------------------------
+                            # Read the Kinect's OWN hand classifier. Deriving grasp
+                            # from the HandTip/Thumb distance does not work on real
+                            # hardware: those joints are almost always Inferred, and
+                            # an inferred tip is placed on top of the hand joint, so
+                            # the distance is ~0 and the hand reads CLOSED forever
+                            # (which made Monster Blaster fire non-stop).
+                            try:
+                                temp_joints[self.HAND_STATE_LEFT] = (
+                                    int(tracked_body.hand_left_state),
+                                    int(getattr(tracked_body, "hand_left_confidence", 1)))
+                                temp_joints[self.HAND_STATE_RIGHT] = (
+                                    int(tracked_body.hand_right_state),
+                                    int(getattr(tracked_body, "hand_right_confidence", 1)))
                             except Exception:
                                 pass
 
                             with self.lock:
                                 self.latest_joints = temp_joints
+                                # Per-joint confidence, so downstream code can tell
+                                # a measured joint from a guessed one.
+                                self.latest_tracking_states = tracking_states
                                 self.status = "Tracking Patient"
                         else:
                             # Hold last pose during brief dropout window
@@ -473,6 +583,11 @@ class JointFrameReader:
             "Free Movement": "free_reach",
             # Endless Runner drives its own full-body gesture script.
             "Endless Runner": "endless_runner",
+            # Plus-suite free-movement sessions (Ice Skater / Duck & Cover /
+            # Launch Pad). Same joint contract as Kinect/webcam — only the
+            # synthetic animation differs so demos work offline.
+            "Balance Control": "balance_sway",
+            "Jump Training": "jump_squat",
             # Legacy names
             "Shoulder Flexion": "shoulder_flexion",
             "Shoulder Abduction": "shoulder_abduction",
@@ -770,6 +885,57 @@ class JointFrameReader:
                     joints[ank_id] = (kx, ky - 0.45 + hop * 0.4, sb[2])
                     joints[foot_id] = (kx, ky - 0.50 + hop * 0.4, sb[2] - 0.05)
 
+            elif pattern == "balance_sway":
+                # Controlled lateral weight-shift for Ice Skater. Overshoots
+                # the lean enter threshold (±12°) then recentres.
+                cycle = (self.sim_t - SETTLE) % 5.0
+                lean_deg = 20.0 * math.sin(cycle / 5.0 * 2.0 * math.pi)
+                th = math.radians(lean_deg)
+                sb = np.array(joints[0])
+                torso = 0.50
+                sp_sho = (sb[0] + torso * math.sin(th), sb[1] + torso * math.cos(th), sb[2])
+                joints[1] = (sb[0] + 0.5 * torso * math.sin(th),
+                             sb[1] + 0.5 * torso * math.cos(th), sb[2])
+                joints[20] = sp_sho
+                joints[2] = (sp_sho[0] + 0.10 * math.sin(th), sp_sho[1] + 0.10, sp_sho[2])
+                joints[3] = (sp_sho[0] + 0.26 * math.sin(th), sp_sho[1] + 0.26, sp_sho[2])
+                for sh_id, off in ((4, -0.20), (8, 0.20)):
+                    joints[sh_id] = (sp_sho[0] + off, sp_sho[1], sp_sho[2])
+                    joints[sh_id + 1] = (sp_sho[0] + off * 1.05, sp_sho[1] - 0.30, sp_sho[2])
+                    joints[sh_id + 2] = (sp_sho[0] + off * 1.1, sp_sho[1] - 0.58, sp_sho[2])
+                    joints[sh_id + 3] = (sp_sho[0] + off * 1.1, sp_sho[1] - 0.68, sp_sho[2])
+
+            elif pattern == "jump_squat":
+                # Alternating hop / squat for Launch Pad + Duck & Cover.
+                cycle = (self.sim_t - SETTLE) % 6.0
+                hop = squat = 0.0
+                if cycle < 2.5:
+                    hop = 0.18 * max(0.0, math.sin(cycle / 2.5 * math.pi))
+                elif cycle < 5.0:
+                    squat = 0.17 * max(0.0, math.sin((cycle - 2.5) / 2.5 * math.pi))
+                dy = hop - squat
+                sb = np.array(joints[0])
+                hip_y = sb[1] + dy
+                joints[0] = (sb[0], hip_y, sb[2])
+                joints[1] = (sb[0], hip_y + 0.25, sb[2])
+                joints[20] = (sb[0], hip_y + 0.50, sb[2])
+                joints[2] = (sb[0], hip_y + 0.60, sb[2])
+                joints[3] = (sb[0], hip_y + 0.76, sb[2])
+                for sh_id, off in ((4, -0.20), (8, 0.20)):
+                    joints[sh_id] = (sb[0] + off, hip_y + 0.50, sb[2])
+                    joints[sh_id + 1] = (sb[0] + off * 1.1, hip_y + 0.20, sb[2])
+                    joints[sh_id + 2] = (sb[0] + off * 1.2, hip_y - 0.08, sb[2])
+                    joints[sh_id + 3] = (sb[0] + off * 1.2, hip_y - 0.18, sb[2])
+                knee_bend = math.radians(70.0 * (squat / 0.17)) if squat > 0 else 0.0
+                for hip_id, knee_id, ank_id, foot_id, xo in (
+                        (12, 13, 14, 15, -0.10), (16, 17, 18, 19, 0.10)):
+                    hx = sb[0] + xo
+                    joints[hip_id] = (hx, hip_y, sb[2])
+                    kx, ky = hx, hip_y - 0.45 * math.cos(knee_bend)
+                    joints[knee_id] = (kx, ky, sb[2] - 0.45 * math.sin(knee_bend))
+                    joints[ank_id] = (kx, ky - 0.45 + hop * 0.4, sb[2])
+                    joints[foot_id] = (kx, ky - 0.50 + hop * 0.4, sb[2] - 0.05)
+
             # Keep the 25-joint fingertips/thumbs attached to their hand, so they
             # follow along whenever an arm pattern has moved the hand joint.
             #
@@ -778,7 +944,7 @@ class JointFrameReader:
             # open->close cycle (well past the ~0.10 m threshold in both
             # directions) so the fist visibly opens and closes; each hand runs on
             # its own phase so left and right don't fire simultaneously.
-            grasp_cycle = pattern in ("free_reach", "hand_grasp")
+            grasp_cycle = pattern in ("free_reach", "hand_grasp", "balance_sway", "jump_squat")
             for wrist_id, hand_id, tip_id, thumb_id, sgn, gphase in (
                     (6, 7, 21, 22, -1.0, 0.0),          # left  wrist, hand, tip, thumb
                     (10, 11, 23, 24, 1.0, math.pi)):    # right wrist, hand, tip, thumb

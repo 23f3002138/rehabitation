@@ -40,6 +40,59 @@ function fxAlpha(color, a) {
 
 
 /* ---------------------------------------------------------------- */
+/* 0a. Mirror — ONE definition of which way is left                   */
+/* ---------------------------------------------------------------- */
+/**
+ * The sensor faces the patient, so "the patient's right" and "the right of
+ * the screen" are not automatically the same thing — and this codebase used
+ * to answer that question in two contradictory places:
+ *
+ *   trackedFigure()  had  mirror: -1   -> patient's +x drawn to screen LEFT
+ *   makeProjector()  had  no mirror    -> patient's +x drawn to screen RIGHT
+ *
+ * So mannequin games and hand games moved in OPPOSITE directions, and the
+ * runner's lane came from a third place again (the engine's lean sign).
+ * That is why left/right felt wrong and felt wrong inconsistently.
+ *
+ * Everything now goes through this one setting.
+ *
+ *   on = true  -> MIRROR view: the patient moves left, the avatar moves left,
+ *                 exactly like looking in a mirror. This is what feels natural
+ *                 when someone is facing a screen, and is the default.
+ *   on = false -> CAMERA view: what a photographer would see.
+ *
+ * It is a setting rather than a constant because the sign of the Kinect's X
+ * axis differs between sensor generations and driver stacks; if a rig reports
+ * the opposite convention this is a one-click fix instead of a code change.
+ */
+const Mirror = {
+  on: true,
+
+  load() {
+    try {
+      const v = localStorage.getItem("rehab.mirror");
+      if (v !== null) this.on = v === "1";
+    } catch (e) { /* storage unavailable — keep the default */ }
+  },
+  save() {
+    try { localStorage.setItem("rehab.mirror", this.on ? "1" : "0"); }
+    catch (e) { /* ignore */ }
+  },
+  set(v) { this.on = !!v; this.save(); },
+  toggle() { this.set(!this.on); },
+
+  /** Sign to apply to any patient-space X offset before drawing it. */
+  get sign() { return this.on ? 1 : -1; },
+
+  /** Map a patient-space X delta (metres) to a screen-space direction. */
+  x(dx) { return this.sign * dx; },
+
+  /** Map a discrete left/right choice (-1 / 0 / +1) to a screen direction. */
+  lane(n) { return this.sign * n; },
+};
+
+
+/* ---------------------------------------------------------------- */
 /* 0b. Avatar sizing — ONE medium size for the mannequin everywhere   */
 /* ---------------------------------------------------------------- */
 /* Previously every game picked its own scale (0.65 .. 0.92 for posed
@@ -78,25 +131,68 @@ const GameDiff = {
   targetCount: 5,    // simultaneous targets on screen
   holdTime: 1,       // required hold-at-target multiplier
 
+  /* ---- who these numbers are for -------------------------------------
+     The patients are elderly, or recovering from paralysis. For them the
+     limiting factor is not strength, it is TIME: movement initiation is
+     delayed, reaching is slow, and reaction time is long. A target that
+     leaves before the patient can get to it does not train anything - it
+     teaches failure and the patient disengages.
+
+     So the whole scale is deliberately slow. Even "Hard" here (0.70) is
+     slower than the old "Medium" (1.00) was, because the old scale was
+     tuned by someone able-bodied testing at a desk. A therapist who wants
+     a specific game faster can raise it in that game's own ⚙ settings;
+     the default must never outrun the patient.
+
+     Note the asymmetry between the axes. Going up a band makes things
+     modestly quicker and busier, but targets stay LARGE and hit tolerance
+     stays GENEROUS at every band (targetScale and tolerance never drop
+     below 1.0). Precision is the ability most damaged by hemiparesis, so
+     progression is paced by speed, never by demanding finer control.
+
+     This is the GAMEPLAY half of difficulty only. The CLINICAL half - the
+     prescribed ROM target the patient must reach - lives server-side in
+     game_server.scale_target and is clamped to AAOS norms. Do not slow
+     that down to match; the two are independent on purpose. -------------- */
   PRESETS: {
-    Slow:   { speed: 0.62, spawnRate: 0.60, targetScale: 1.28, tolerance: 1.45, toughness: 0.60, targetCount: 3, holdTime: 0.7 },
-    Medium: { speed: 1.00, spawnRate: 1.00, targetScale: 1.00, tolerance: 1.00, toughness: 1.00, targetCount: 5, holdTime: 1.0 },
-    Hard:   { speed: 1.55, spawnRate: 1.60, targetScale: 0.76, tolerance: 0.72, toughness: 1.70, targetCount: 7, holdTime: 1.4 },
+    Slow:   { speed: 0.28, spawnRate: 0.32, targetScale: 1.60, tolerance: 2.00, toughness: 0.30, targetCount: 2, holdTime: 0.45 },
+    Medium: { speed: 0.45, spawnRate: 0.50, targetScale: 1.38, tolerance: 1.60, toughness: 0.50, targetCount: 3, holdTime: 0.65 },
+    Hard:   { speed: 0.70, spawnRate: 0.78, targetScale: 1.15, tolerance: 1.28, toughness: 0.80, targetCount: 4, holdTime: 0.90 },
   },
+
+  /* Levelling stops here. Before this cap, level was 1 + floor(score/80)
+     with no ceiling, and every level multiplied speed by another 6%. A good
+     session reached LEVEL 84, where the ramp alone was ~6x - the game ran
+     roughly six times faster than designed and became literally unplayable.
+     Nobody would ever have chosen those settings; they were reached by
+     accident, which is exactly why the cap has to exist in code. */
+  MAX_LEVEL: 10,
+
+  /* Total speed-up from level 1 to MAX_LEVEL. 1.15 means the fastest the
+     game EVER gets is 15% above the chosen band - so level 10 on Medium
+     still feels like Medium, which is the point. */
+  MAX_RAMP: 1.15,
 
   /** Called each frame from app.js with the selected difficulty + player level. */
   sync(name, level) {
     this.name = this.PRESETS[name] ? name : "Medium";
-    this.level = Math.max(1, level || 1);
+    this.level = Math.min(this.MAX_LEVEL, Math.max(1, level || 1));
     const p = this.PRESETS[this.name];
-    // Levelling adds a gentle extra ramp on top of the chosen band, so a long
-    // run gets harder without ever jumping a whole difficulty band.
-    const ramp = 1 + (this.level - 1) * 0.06;
+    // Spread the whole allowed ramp evenly across the levels, then clamp.
+    // Deriving the per-level step from MAX_RAMP (rather than hard-coding
+    // 0.06) means the ceiling cannot be escaped by changing MAX_LEVEL.
+    const step = (this.MAX_RAMP - 1) / Math.max(1, this.MAX_LEVEL - 1);
+    const ramp = Math.min(this.MAX_RAMP, 1 + (this.level - 1) * step);
+
+    // Only pace scales with level.
     this.speed = p.speed * ramp;
     this.spawnRate = p.spawnRate * ramp;
-    this.targetScale = p.targetScale / Math.min(1.35, ramp);
-    this.tolerance = p.tolerance / Math.min(1.30, ramp);
-    this.toughness = p.toughness * ramp;
+    // Size, precision and endurance demands are fixed by the band alone.
+    // Shrinking targets and tightening the hit radius as the score climbed
+    // was the other half of why long sessions became impossible.
+    this.targetScale = p.targetScale;
+    this.tolerance = p.tolerance;
+    this.toughness = p.toughness;
     this.targetCount = p.targetCount;
     this.holdTime = p.holdTime;
     // keep the legacy Diff object in avatar.js in step
@@ -590,7 +686,8 @@ function makeProjector(s, key = "default", scale = 360) {
   a[0] += 0.28 * (base[0] - a[0]);
   a[1] += 0.28 * (base[1] - a[1]);
 
-  const px = (pt) => (pt ? GAME_W / 2 + (pt[0] - a[0]) * scale : null);
+  // Mirror.x() is the single place that decides which way is left.
+  const px = (pt) => (pt ? GAME_W / 2 + Mirror.x(pt[0] - a[0]) * scale : null);
   const py = (pt) => (pt ? GAME_H / 2 - (pt[1] - a[1]) * scale : null);
   const pt2 = (p) => (p ? [px(p), py(p)] : null);
 
@@ -701,6 +798,38 @@ function tickFX(ctx, t) {
 }
 
 /** Full reset — call from every game's init(). */
+/* Progress toward a goal, which never shows an impossible fraction.
+ *
+ * Games were rendering `${count} / ${goal}` raw, so a patient who kept going
+ * past the target saw "13 / 5 Apples". That reads as broken, and it quietly
+ * removes the one thing the counter is for — knowing how far through you are.
+ *
+ * Completing the goal is meant to be repeatable (the reward loop is what keeps
+ * a patient exercising), so this shows position within the CURRENT round and
+ * counts finished rounds beside it:
+ *
+ *     3 of 5   ->  "Apples 3 / 5"
+ *     5 of 5   ->  "Apples 5 / 5  ✓"
+ *     13 of 5  ->  "Apples 3 / 5  ·  2x done"
+ *
+ * An exact multiple shows a FULL bar rather than 0, because finishing a round
+ * should read as finished, not as being back at nothing.
+ */
+function goalChip(ctx, label, count, goal, x, y) {
+  goal = Math.max(1, Math.round(goal || 1));
+  count = Math.max(0, Math.round(count || 0));
+  const rounds = Math.floor(count / goal);
+  const rem = count % goal;
+  const shown = (rem === 0 && count > 0) ? goal : rem;
+  let txt = `${label} ${shown} / ${goal}`;
+  if (rounds >= 1) txt += (rem === 0 && rounds === 1) ? "  ✓" : `  ·  ${rounds}x done`;
+  chip(ctx, txt, x, y);
+}
+
 function resetFX() {
   Shake.reset(); Combo.reset(); Splash.reset(); HandTrail.reset();
+  // Clear the avatar's smoothing and floor reference too. Without this the
+  // filters carry the previous patient's pose into the next game and the
+  // figure visibly slides into place over the first second.
+  if (typeof Human !== "undefined") Human.reset();
 }

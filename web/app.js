@@ -347,26 +347,41 @@ const Sound = {
 
 /* ---- level / score progression ---- */
 const Level = { level: 1, score: 0 };
+
+/* Levels are capped. Uncapped, this was `1 + floor(score / 80)`, so a patient
+   who did well simply kept levelling — LEVEL 84 was reached in a real session
+   — and every level made the game faster. The cap lives in GameDiff so the
+   ceiling is defined in exactly one place; read it rather than repeating 10. */
+const MAX_LEVEL = (typeof GameDiff !== "undefined" && GameDiff.MAX_LEVEL) || 10;
+
+/* Points needed per level. Raised from 80 so the ten levels span a whole
+   session rather than the first few minutes: reaching the top should feel
+   earned, and at this pace scores accumulate more slowly anyway. */
+const POINTS_PER_LEVEL = 120;
+
 function updateLevel(score) {
   Level.score = score;
-  const newLevel = 1 + Math.floor(score / 80);
+  const newLevel = Math.min(MAX_LEVEL, 1 + Math.floor(score / POINTS_PER_LEVEL));
   if (newLevel !== Level.level) {
     const leveledUp = newLevel > Level.level;
     Level.level = newLevel;
     if (leveledUp) {
-      showBanner(`LEVEL ${Level.level}!`, false, "info");
+      showBanner(newLevel >= MAX_LEVEL ? `LEVEL ${MAX_LEVEL} — TOP LEVEL!`
+                                       : `LEVEL ${Level.level}!`, false, "info");
       Sound.levelUp();
     }
   }
-  Diff.level = Level.level;
   const diffName = $("difficulty-select") ? $("difficulty-select").value : "Medium";
-  const diffBase = { Slow: 0.70, Medium: 1.0, Hard: 1.15 }[diffName] || 1.0;
-  Diff.mul = diffBase * (1 + (Level.level - 1) * 0.08);
   // Push the selected band into the gameplay difficulty model so Slow/Medium/
   // Hard actually change speeds, spawn rates, hit tolerance and enemy HP —
   // not just the prescribed ROM target on the server.
+  //
+  // GameDiff.sync() also sets Diff.level and Diff.mul for avatar.js, so this
+  // must NOT compute Diff.mul itself. It used to, with its own uncapped
+  // `1 + (level-1) * 0.08` ramp — a second, faster, invisible speed curve that
+  // sync() then silently overwrote. Two ramps, one of them dead code.
   GameDiff.sync(diffName, Level.level);
-  $("hud-level").textContent = diffName;
+  $("hud-level").textContent = `${diffName} · L${Level.level}`;
   $("hud-score").textContent = Math.round(score);
 }
 
@@ -407,6 +422,9 @@ function openGame(game) {
   // Sync difficulty BEFORE init() so the game builds its first targets at the
   // right size/count/speed rather than at defaults for one frame.
   GameDiff.sync($("difficulty-select") ? $("difficulty-select").value : "Medium", 1);
+  // Render THIS game's own settings into the ⚙ panel before init(), so the
+  // game reads its stored values on the first build rather than one frame late.
+  renderGameSettings(game);
   if (!game.arcade) game.init();
   $("game-hub").classList.add("hidden");
   $("game-screen").classList.remove("hidden");
@@ -415,6 +433,8 @@ function openGame(game) {
     `<h2>${game.icon} ${game.title}</h2><span>${game.exercise || game.tag + " · full-body tracking"}</span>`;
   const ex = game.exercise ? exercises.find(e => e.name === game.exercise) : null;
   $("game-side").parentElement.style.display = ex && ex.usesSide ? "" : "none";
+  // Bilateral hold games (Scarecrow) need Both sides measured.
+  if (game.preferBoth && $("game-side")) $("game-side").value = "Both";
   $("hud-m1-label").textContent = "REPS";
   $("hud-m2-label").textContent = "ANGLE";
   $("hud-m1").textContent = "0";
@@ -510,6 +530,8 @@ async function stopGameSession(showOverlay) {
   const payload = { action: "stop", game: currentGame ? currentGame.title : "" };
   if (currentGame && currentGame.arcade && arcadeInst)
     payload.metrics = arcadeInst.metrics();
+  else if (currentGame && typeof currentGame.metrics === "function")
+    payload.metrics = currentGame.metrics();
   const sum = await api.post("/api/session", payload);
   sessionActive = false;
   $("ctl-play").textContent = "▶";
@@ -517,13 +539,18 @@ async function stopGameSession(showOverlay) {
     const gm = sum.game_metrics || {};
     const mm = sum.motion_metrics || {};
     let rows;
-    if (currentGame && currentGame.arcade) {
+    const isActivity = currentGame && (
+      currentGame.arcade ||
+      typeof currentGame.metrics === "function" &&
+      ["Free Movement", "Endless Runner", "Balance Control", "Jump Training"]
+        .includes(currentGame.exercise)
+    );
+    if (isActivity || (gm.hits != null && !(sum.reps_count > 0))) {
       rows = `
         <div>Score</div><div><b>${sum.score}</b></div>
         <div>Level reached</div><div><b>${Level.level}</b></div>
-        <div>Hits</div><div><b>${gm.hits ?? 0}</b></div>
-        <div>Accuracy</div><div><b>${((gm.accuracy ?? 0) * 100).toFixed(0)}%</b></div>
-        <div>Avg reaction</div><div><b>${gm.avg_reaction_s ?? 0} s</b></div>
+        <div>Successes</div><div><b>${gm.hits ?? sum.reps_count ?? 0}</b></div>
+        <div>Accuracy</div><div><b>${((gm.accuracy ?? (sum.success_rate || 0) / 100) * 100).toFixed(0)}%</b></div>
         <div>Arm symmetry</div><div><b>${mm.arm_symmetry ?? "-"}</b></div>
         <div>CoM sway (ML)</div><div><b>${mm.com_sway_ml_cm ?? "-"} cm</b></div>
         <div>Hand path L / R</div><div><b>${mm.hand_path_left_m ?? 0} / ${mm.hand_path_right_m ?? 0} m</b></div>`;
@@ -561,6 +588,57 @@ $("ctl-sound").onclick = () => {
 /* Timeline + session-length timer removed from the control bar — sessions now
    run as free play (no fixed 3-minute countdown). sessionLenMode stays "free". */
 $("ctl-settings").onclick = () => $("settings-pop").classList.toggle("hidden");
+
+/* ---- per-game settings ----
+   Draws the current game's own controls under the global ones. Changing any of
+   them re-runs init() so the change is visible immediately rather than at the
+   next game open — a therapist adjusting a target count wants to see it now.
+   Arcade games manage their own instance, so they are re-opened instead. */
+function renderGameSettings(game) {
+  const host = $("game-settings");
+  if (!host || typeof GameSettings === "undefined") return;
+  if (!game) { host.innerHTML = ""; return; }
+  GameSettings.render(game, host, () => {
+    try {
+      if (!game.arcade && typeof game.init === "function") game.init();
+      showBanner("SETTING APPLIED", false, "info");
+    } catch (e) {
+      console.error("re-init after settings change failed", e);
+    }
+  });
+  // Flag a non-default setup so nobody wonders why this station behaves
+  // differently from the one next to it.
+  const btn = $("ctl-settings");
+  if (btn) btn.classList.toggle("customised", GameSettings.isCustomised(game));
+}
+
+/* ---- mirror + gesture sensitivity ----
+   Mirror is client-side (it only affects how motion is DRAWN). Sensitivity is
+   server-side, because the engine owns gesture thresholds and must stay the
+   single source of truth for what counts as a movement. */
+Mirror.load();
+if ($("mirror-select")) {
+  $("mirror-select").value = Mirror.on ? "1" : "0";
+  $("mirror-select").onchange = (e) => {
+    Mirror.set(e.target.value === "1");
+    showBanner(Mirror.on ? "MIRROR VIEW" : "CAMERA VIEW", false, "info");
+  };
+}
+async function pushSensitivity(v) {
+  try { await api.post("/api/gesture-settings", { sensitivity: parseFloat(v) }); }
+  catch (e) { /* older server build — thresholds stay at their defaults */ }
+}
+if ($("sensitivity-select")) {
+  const saved = (() => { try { return localStorage.getItem("rehab.sensitivity"); } catch (e) { return null; } })();
+  if (saved) $("sensitivity-select").value = saved;
+  $("sensitivity-select").onchange = (e) => {
+    try { localStorage.setItem("rehab.sensitivity", e.target.value); } catch (err) {}
+    pushSensitivity(e.target.value);
+    showBanner("SENSITIVITY: " + e.target.selectedOptions[0].textContent.split("—")[0].trim(),
+               false, "info");
+  };
+  pushSensitivity($("sensitivity-select").value);
+}
 $("ctl-camera").onclick = () => {
   const on = $("ctl-camera").classList.toggle("active");
   $("camera-inset").classList.toggle("hidden", !on);
@@ -784,3 +862,4 @@ loadSetup();
 connectStream();
 checkServerVersion();
 setInterval(checkServerVersion, 10000);
+

@@ -301,6 +301,15 @@ class ExerciseDetector:
         acc = central_acceleration(self.rep_angles, self.rep_times) if len(self.rep_angles) >= 3 else [0.0]
         smooth = movement_smoothness(self.rep_angles, self.rep_times) if len(self.rep_angles) >= 5 else 1.0
 
+        # Published movement-smoothness metrics, computed per repetition.
+        # Per-rep rather than per-session because a session contains rests
+        # between reps, and those gaps are not part of the movement.
+        try:
+            import clinical_metrics as CM
+            qual = CM.smoothness(self.rep_angles, self.rep_times)
+        except Exception:
+            qual = {"sparc": None, "ldlj": None}
+
         self.rep_history.append({
             "rep_number": self.rep_count,
             "max_angle": self.current_rep_max_angle,
@@ -309,6 +318,8 @@ class ExerciseDetector:
             "peak_velocity": max((abs(v) for v in vel), default=0.0),
             "peak_acceleration": max((abs(a) for a in acc), default=0.0),
             "smoothness": smooth,
+            "sparc": qual.get("sparc"),
+            "ldlj": qual.get("ldlj"),
             "errors": list(self.current_rep_errors),
             "is_successful": is_success,
             "is_compensated": "Compensated" in self.current_rep_errors,

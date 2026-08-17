@@ -2,6 +2,54 @@
 
 ---
 
+## Clinical accuracy — what a doctor can actually act on
+
+Two measures in the report were not defensible and have been replaced.
+
+### Movement smoothness: SPARC + log dimensionless jerk
+
+The old `smoothness` was a home-grown 0–1 score with no literature behind it —
+no normative range, no reliability figure, nothing to compare against. It is
+replaced by the two metrics a 2024 systematic evaluation found to be the only
+ones with **excellent reliability (ICC > 0.9) and low measurement error
+(CV < 10%)** for upper-limb reaching in subacute stroke:
+
+| Metric | Domain | Responds to | Why both |
+|---|---|---|---|
+| **SPARC** | frequency | movement straightness | **Duration-independent** — a patient who simply moves slower is not scored as less coordinated |
+| **LDLJ** | time | movement duration | Answers a different question, so the pair is more informative than either alone |
+
+Both are dimensionless and negative; closer to zero is smoother. Validated
+against analytically-known signals: an ideal minimum-jerk reach scores
+**−1.39** (published healthy ≈ −1.4), four sub-movements **−3.04**, a 6 Hz
+tremor **−3.05**. Sensor noise does *not* move SPARC (a 10 Hz cut-off rejects
+it), and halving the movement speed changes it by 0.01.
+
+Computed **per repetition**, not per session, because a session contains rests
+between reps and those gaps are not part of the movement.
+
+### Minimal detectable change, per joint
+
+The report used to call any change ≥5° "meaningful" for every joint. That is
+not what the evidence says, and it matters: goniometric measurement error
+alone is 5–10°, so a 5° shoulder change reported as improvement is telling a
+clinician something the measurement cannot support.
+
+| Joint | MDC | Source |
+|---|---|---|
+| Shoulder | 8.0° | ≥8° needed for 90% confidence the change is not measurement error |
+| Knee flexion | 6.3° | smartphone goniometry MDC |
+| Elbow / hip | 5.0–6.0° | general goniometry band (5–10°) |
+| Cervical / trunk | 7.0–8.0° | upper end of the band |
+
+Trend labels are now gated on this: a change inside ±MDC reads **stable**, and
+the session-over-session chart draws the MDC as a **shaded band** around the
+first session. A line that stays inside the band is explicitly labelled *"not
+a demonstrable change"* — which is the single most important thing to stop a
+clinician over-reading a noisy trend.
+
+---
+
 ## Per-session clinical report (`src/session_report.py`)
 
 Every session now writes a **printable clinical report** the moment it stops:

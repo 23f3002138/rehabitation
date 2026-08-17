@@ -66,22 +66,54 @@ def vertex_angle(p_a, p_vertex, p_b):
 def body_frame(joints):
     """Patient body coordinate frame from Kinect 3D joints.
 
-    y_hat : SpineBase -> SpineShoulder (up)
-    x_hat : LeftShoulder -> RightShoulder, orthogonalized against y_hat (patient's right)
-    z_hat : y_hat x x_hat (patient's FORWARD - toward the Kinect, since the
-            patient faces the sensor and Kinect Z grows away from the sensor)
+    y_hat : up    (SpineBase -> SpineShoulder)
+    x_hat : the patient's right (shoulder line, orthogonalized against y_hat)
+    z_hat : y_hat x x_hat -> the patient's FORWARD, toward the sensor
 
-    Returns (x_hat, y_hat, z_hat) or None if joints missing / degenerate.
+    Returns (x_hat, y_hat, z_hat), or None only when nothing usable is left.
+
+    This degrades gracefully instead of failing outright. Every exercise that
+    measures a segment against the body needs this frame, and it used to
+    require all four of SpineBase, SpineShoulder, ShoulderLeft and
+    ShoulderRight. The Kinect flickers individual joints constantly, so a
+    dropout on the patient's LEFT shoulder stopped measurement of the RIGHT
+    arm they were exercising — the single largest source of spurious
+    "not tracked" during real sessions.
+
+    Vertical : SpineBase -> SpineShoulder, else Neck, else Head,
+               else hip-midpoint -> shoulder-midpoint.
+    Lateral  : the shoulder line, else the pelvis line.
     """
-    needed = (SPINE_BASE, SPINE_SHOULDER, SHOULDER_LEFT, SHOULDER_RIGHT)
-    if any(j not in joints for j in needed):
+    # ---- vertical axis ----
+    y = None
+    if SPINE_BASE in joints:
+        for top in (SPINE_SHOULDER, NECK, HEAD):
+            if top in joints:
+                v = _v(joints[top]) - _v(joints[SPINE_BASE])
+                if np.linalg.norm(v) > 1e-6:
+                    y = v
+                    break
+    if y is None and all(j in joints for j in
+                         (HIP_LEFT, HIP_RIGHT, SHOULDER_LEFT, SHOULDER_RIGHT)):
+        hip_mid = (_v(joints[HIP_LEFT]) + _v(joints[HIP_RIGHT])) / 2.0
+        sh_mid = (_v(joints[SHOULDER_LEFT]) + _v(joints[SHOULDER_RIGHT])) / 2.0
+        v = sh_mid - hip_mid
+        if np.linalg.norm(v) > 1e-6:
+            y = v
+    if y is None:
         return None
-    y = _v(joints[SPINE_SHOULDER]) - _v(joints[SPINE_BASE])
-    ny = np.linalg.norm(y)
-    if ny < 1e-9:
+    y = y / np.linalg.norm(y)
+
+    # ---- lateral axis (patient's right) ----
+    m = None
+    if SHOULDER_LEFT in joints and SHOULDER_RIGHT in joints:
+        m = _v(joints[SHOULDER_RIGHT]) - _v(joints[SHOULDER_LEFT])
+    elif HIP_LEFT in joints and HIP_RIGHT in joints:
+        # The pelvis is a valid lateral reference when a shoulder drops out.
+        m = _v(joints[HIP_RIGHT]) - _v(joints[HIP_LEFT])
+    if m is None or np.linalg.norm(m) < 1e-9:
         return None
-    y = y / ny
-    m = _v(joints[SHOULDER_RIGHT]) - _v(joints[SHOULDER_LEFT])
+
     x = m - np.dot(m, y) * y
     nx = np.linalg.norm(x)
     if nx < 1e-9:
@@ -156,18 +188,40 @@ def quat_relative_angles(q, q0):
     return yaw, pitch, roll
 
 
+SPINE_QUAT = -5   # SpineShoulder orientation, last-resort source for head yaw
+
+
 def get_head_orientation(joints):
     """Best available head/neck orientation quaternion, or None.
 
-    Kinect V2 reports a ZERO quaternion for leaf joints (the Head joint), so
-    the Neck joint orientation is used as fallback - it twists with head yaw.
+    Kinect V2 reports a ZERO quaternion for leaf joints, and Head IS a leaf —
+    so the Head orientation is essentially never usable on real hardware. Neck
+    is the practical source, with SpineShoulder as a last resort.
+
+    Neck Rotation (Owl Watch) has nothing to measure without one of these, so
+    the fallback chain is the difference between that game working and being
+    permanently dead.
     """
-    for key in (HEAD_QUAT, NECK_QUAT):
+    for key in (HEAD_QUAT, NECK_QUAT, SPINE_QUAT):
+        q = joints.get(key)
+        if q is None:
+            continue
+        w, x, y, z = q
+        if (w * w + x * x + y * y + z * z) > 0.25:   # non-degenerate
+            return q
+    return None
+
+
+def head_orientation_source(joints):
+    """Which joint the head orientation came from — for diagnostics, so a dead
+    Neck Rotation session can be explained instead of silently reading zero."""
+    for key, name in ((HEAD_QUAT, "Head"), (NECK_QUAT, "Neck"),
+                      (SPINE_QUAT, "SpineShoulder")):
         q = joints.get(key)
         if q is not None:
             w, x, y, z = q
-            if (w * w + x * x + y * y + z * z) > 0.25:   # non-degenerate
-                return q
+            if (w * w + x * x + y * y + z * z) > 0.25:
+                return name
     return None
 
 
@@ -247,31 +301,90 @@ def movement_smoothness(angles, times):
     return 1.0 / (1.0 + dj / 1e6)
 
 
-def compute_hand_grasp(joints, side="Right"):
-    """Measures distance (meters) between HandTip/Thumb and Hand/Wrist joints.
-    Returns dict { 'closed': bool, 'distance': float, 'state': 'closed' | 'open' }."""
+# Kinect V2 HandState enum, and the special joint keys carrying it.
+HAND_STATE_LEFT = -3
+HAND_STATE_RIGHT = -4
+HANDSTATE_UNKNOWN, HANDSTATE_NOTTRACKED = 0, 1
+HANDSTATE_OPEN, HANDSTATE_CLOSED, HANDSTATE_LASSO = 2, 3, 4
+# Joint TrackingState
+TRACK_NOT, TRACK_INFERRED, TRACK_TRACKED = 0, 1, 2
+
+# Fingertip-to-hand distance below which a hand is considered closed, used only
+# when the fingertip is genuinely TRACKED (see below).
+GRASP_CLOSED_M = 0.10
+# An inferred fingertip is frequently placed exactly on the hand joint. Any
+# reading below this is not a fist, it is a missing measurement.
+GRASP_DEGENERATE_M = 0.02
+
+
+def compute_hand_grasp(joints, side="Right", tracking_states=None):
+    """Open / closed state of one hand.
+
+    Prefers the Kinect's OWN hand classifier (HandState), which is what the
+    sensor is actually good at. The fingertip-distance heuristic is only a
+    fallback, and only when the fingertip is genuinely Tracked.
+
+    This ordering matters: HandTip and Thumb are almost always *Inferred* on
+    real hardware, and the SDK places an inferred fingertip on top of the hand
+    joint. The distance is then ~0, the hand reads CLOSED on every frame, and
+    a grasp-triggered game fires continuously and can never be released.
+    Reading the raw distance without checking confidence is the bug.
+
+    Returns { closed, distance, state, source }, where state is
+    'closed' | 'open' | 'unknown'. Callers must treat 'unknown' as "do not
+    fire" rather than as open or closed.
+    """
     if side == "Left":
-        hand, tip, thumb = 7, 21, 22
+        hand, tip, thumb, hs_key = 7, 21, 22, HAND_STATE_LEFT
     else:
-        hand, tip, thumb = 11, 23, 24
+        hand, tip, thumb, hs_key = 11, 23, 24, HAND_STATE_RIGHT
+
+    # ---- 1. the sensor's own classifier ----
+    hs = joints.get(hs_key)
+    if hs is not None:
+        state_val = hs[0] if isinstance(hs, (tuple, list)) else int(hs)
+        conf = (hs[1] if isinstance(hs, (tuple, list)) and len(hs) > 1 else 1)
+        if state_val == HANDSTATE_CLOSED:
+            return {"closed": True, "distance": None, "state": "closed",
+                    "source": "sensor", "confidence": conf}
+        if state_val in (HANDSTATE_OPEN, HANDSTATE_LASSO):
+            return {"closed": False, "distance": None, "state": "open",
+                    "source": "sensor", "confidence": conf}
+        # UNKNOWN / NOTTRACKED -> fall through to the geometric estimate
 
     if hand not in joints:
-        return {"closed": False, "distance": 0.20, "state": "open"}
+        return {"closed": False, "distance": None, "state": "unknown",
+                "source": "none", "confidence": 0}
 
-    ref_joint = tip if tip in joints else (thumb if thumb in joints else None)
-    if ref_joint is None:
-        return {"closed": False, "distance": 0.20, "state": "open"}
+    # ---- 2. fingertip distance, but only if the fingertip is TRACKED ----
+    ts = tracking_states or {}
+    ref = None
+    for cand in (tip, thumb):
+        if cand not in joints:
+            continue
+        # With no tracking-state information (e.g. the simulator) we accept the
+        # joint; on real hardware an Inferred tip is rejected.
+        if ts and ts.get(cand, TRACK_NOT) != TRACK_TRACKED:
+            continue
+        ref = cand
+        break
+    if ref is None:
+        return {"closed": False, "distance": None, "state": "unknown",
+                "source": "none", "confidence": 0}
 
     hp = np.asarray(joints[hand], dtype=float)
-    tp = np.asarray(joints[ref_joint], dtype=float)
+    tp = np.asarray(joints[ref], dtype=float)
     dist = float(np.linalg.norm(tp - hp))
 
-    closed = dist < 0.10
-    return {
-        "closed": closed,
-        "distance": round(dist, 4),
-        "state": "closed" if closed else "open"
-    }
+    if dist < GRASP_DEGENERATE_M:
+        # Collapsed onto the hand: a missing measurement, not a fist.
+        return {"closed": False, "distance": round(dist, 4), "state": "unknown",
+                "source": "degenerate", "confidence": 0}
+
+    closed = dist < GRASP_CLOSED_M
+    return {"closed": closed, "distance": round(dist, 4),
+            "state": "closed" if closed else "open",
+            "source": "distance", "confidence": 1}
 
 
 # ---------------------------------------------------------------------------
@@ -597,6 +710,11 @@ def posture_baseline(joints):
         if torso > 1e-6:
             out["torso_len"] = torso
             out["hip_y"] = float(joints[SPINE_BASE][1])
+    ankles = [joints[j][1] for j in (ANKLE_LEFT, ANKLE_RIGHT) if j in joints]
+    if len(ankles) == 2:
+        # Resting foot height, so a jump can be detected from the ankles when
+        # the spine estimate degrades mid-air.
+        out["ankle_y"] = float(sum(ankles) / 2.0)
     knees = []
     for side in ("Left", "Right"):
         a = angle_knee_flexion(joints, side)
@@ -607,11 +725,15 @@ def posture_baseline(joints):
     return out
 
 
-def compute_posture_gestures(joints, calib=None, prev=None):
+def compute_posture_gestures(joints, calib=None, prev=None, sensitivity=1.0):
     """Lane / jump / crouch state for the endless-runner game.
 
     prev : the previous frame's returned dict, used for lane hysteresis so the
            player doesn't flicker between lanes while hovering on a threshold.
+    sensitivity : >1 makes SMALLER movements register (thresholds divided by
+           it), <1 demands a bigger movement. Patients with limited trunk
+           control or a low-mounted sensor need this; the fixed thresholds
+           asked for more lean than many could produce.
 
     Returns a dict:
       lane        -1 (left) | 0 (centre) | 1 (right)
@@ -669,22 +791,67 @@ def compute_posture_gestures(joints, calib=None, prev=None):
         lean = abs(lean)
     out["lean"] = round(float(lean), 2)
 
+    sens = max(0.35, min(3.0, float(sensitivity or 1.0)))
+    enter = LEAN_ENTER_DEG / sens
+    exit_ = LEAN_EXIT_DEG / sens
+    out["leanEnter"] = round(enter, 1)
+
     prev_lane = int((prev or {}).get("lane", 0))
-    if abs(lean) >= LEAN_ENTER_DEG:
+    if abs(lean) >= enter:
         out["lane"] = 1 if lean > 0 else -1
-    elif abs(lean) <= LEAN_EXIT_DEG:
+    elif abs(lean) <= exit_:
         out["lane"] = 0
     else:
         out["lane"] = prev_lane          # inside the dead-band: hold
 
-    # ---- 2. vertical hip travel -> jump / crouch ---------------------------
+    # ---- 2. vertical travel -> jump / crouch -------------------------------
     hip_y = float(joints[SPINE_BASE][1])
     base_y = float(calib.get("hip_y", hip_y))
     dy = (hip_y - base_y) / torso
 
     out["jumpRise"] = round(max(0.0, dy), 4)
     out["crouchDrop"] = round(max(0.0, -dy), 4)
-    out["jump"] = dy >= JUMP_RISE_FRAC
+
+    # Jump detection needs THREE independent chances to fire.
+    #
+    # A hip-rise threshold alone misses a lot of real jumps: the Kinect
+    # degrades badly at the top of a hop (the skeleton is briefly airborne and
+    # partially out of the depth sweet spot), the spine estimate lags, and a
+    # patient's jump may only lift the hips a few centimetres. Requiring one
+    # noisy signal to cross one fixed line is why jumps "frequently don't
+    # sense".
+    #
+    #   a) hip rise            — the clean case
+    #   b) both ankles lifting — survives a bad spine estimate mid-air
+    #   c) upward hip velocity — catches the take-off before the peak, which
+    #                            matters because the peak is the worst-tracked
+    #                            instant of the whole movement
+    jump_thresh = JUMP_RISE_FRAC / sens
+    jumped = dy >= jump_thresh
+
+    ankles = [joints[j][1] for j in (ANKLE_LEFT, ANKLE_RIGHT) if j in joints]
+    ankle_base = calib.get("ankle_y")
+    if not jumped and ankle_base is not None and len(ankles) == 2:
+        lift = (sum(ankles) / 2.0 - float(ankle_base)) / torso
+        out["ankleLift"] = round(lift, 4)
+        # The hips must be RISING, not merely "not dropping". Bending the
+        # knees also lifts the ankles (the shank swings up behind), so a
+        # knees-bent pose with static hips would otherwise read as a jump —
+        # and since a jump cancels a crouch, squatting would register as the
+        # opposite gesture. In a real jump the hips always travel upward, so
+        # requiring that is both the fix and the physically correct rule.
+        if lift >= (JUMP_RISE_FRAC * 0.6) / sens and dy >= JUMP_RISE_FRAC * 0.25:
+            jumped = True
+
+    prev_hip = (prev or {}).get("_hipY")
+    if prev_hip is not None:
+        vel = (hip_y - float(prev_hip)) / torso        # per frame, torso-normalised
+        out["hipVel"] = round(vel, 4)
+        if not jumped and vel >= (0.020 / sens) and dy >= (jump_thresh * 0.45):
+            jumped = True
+    out["_hipY"] = hip_y      # threaded to the next frame for the velocity test
+
+    out["jump"] = jumped
 
     knees = [a for a in (angle_knee_flexion(joints, s) for s in ("Left", "Right"))
              if a is not None]
@@ -694,7 +861,7 @@ def compute_posture_gestures(joints, calib=None, prev=None):
     # Crouch fires on EITHER a hip drop or clear knee flexion — a patient in a
     # chair or with limited squat depth still registers via the knees.
     knee_bent = out["knee"] is not None and out["knee"] <= CROUCH_KNEE_DEG
-    out["crouch"] = (-dy >= CROUCH_DROP_FRAC) or knee_bent
+    out["crouch"] = (-dy >= CROUCH_DROP_FRAC / sens) or knee_bent
     if out["jump"]:
         out["crouch"] = False            # can't be both; rising wins
 

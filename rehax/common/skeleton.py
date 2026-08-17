@@ -70,6 +70,25 @@ class SkeletonFrame:
     subject_id: str | None = None
     frame_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     schema_version: str = SCHEMA_VERSION
+    # Non-positional signals a sensor can measure but that are not joints.
+    #
+    # Without this the bus could only carry XYZ, so everything a real Kinect
+    # knows BEYOND positions was silently dropped between the sensor process
+    # and the engine:
+    #
+    #   "hand_left" / "hand_right"  (state, confidence) - the Kinect's own
+    #       grasp classifier. Deriving grasp from HandTip/Thumb distance does
+    #       not work on real hardware (those joints are usually Inferred and
+    #       land on top of the hand joint, so the gap reads ~0 = closed
+    #       forever). Losing this is what kills the grasp games on a real
+    #       sensor while they work in the built-in simulator.
+    #   "quat_head" / "quat_neck" / "quat_spine_shoulder"  (w, x, y, z)
+    #       joint orientations. Neck Rotation is measured from head yaw, so
+    #       without these all three neck games have nothing to measure.
+    #
+    # Kept as a free-form dict so a new sensor can add a signal without a
+    # schema change. Consumers must treat every key as optional.
+    extras: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.source_type not in _SOURCE_TYPES:
@@ -103,6 +122,7 @@ class SkeletonFrame:
             subject_id=self.subject_id,
             frame_id=self.frame_id,
             schema_version=self.schema_version,
+            extras=dict(self.extras),
         )
         return clone
 
@@ -118,6 +138,7 @@ class SkeletonFrame:
             "unit": self.unit,
             "subject_id": self.subject_id,
             "joints": {str(j): s.to_dict() for j, s in self.joints.items()},
+            "extras": self.extras,
         }
 
     @classmethod
@@ -135,4 +156,5 @@ class SkeletonFrame:
             subject_id=d.get("subject_id"),
             frame_id=d.get("frame_id", uuid.uuid4().hex),
             schema_version=d.get("schema_version", SCHEMA_VERSION),
+            extras=d.get("extras") or {},
         )

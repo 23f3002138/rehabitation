@@ -57,19 +57,56 @@ class KinectServer(BaseCaptureServer):
             self._reader.stop()
             self._reader = None
 
+    # Negative keys the Kinect driver stores alongside the positional joints.
+    # They are NOT joints, so they travel in SkeletonFrame.extras.
+    _HEAD_QUAT, _NECK_QUAT, _SPINE_QUAT = -1, -2, -5
+    _HAND_L, _HAND_R = -3, -4
+
     def read_frame(self) -> SkeletonFrame | None:
         joints_by_id, _frame, _status = self._reader.get_frame()
         if not joints_by_id:
             return None
+
+        # Per-joint TrackingState from the driver: 2 = Tracked (measured),
+        # 1 = Inferred (guessed by the SDK). Passing Inferred through as if it
+        # were measured is how a guessed limb silently drives a clinical angle,
+        # so the state travels with the sample instead of being flattened to a
+        # blanket 0.95 confidence for everything.
+        states = {}
+        if hasattr(self._reader, "get_tracking_states"):
+            try:
+                states = self._reader.get_tracking_states() or {}
+            except Exception:
+                states = {}
+
         js: dict = {}
         for kid, joint in _KINECT_ID.items():
-            pos = joints_by_id.get(kid)          # ignores quaternion keys (-1, -2)
+            pos = joints_by_id.get(kid)
             if pos is None:
                 continue
             x, y, z = pos
-            js[joint] = JointSample(x=float(x), y=float(y), z=float(z),
-                                    confidence=0.95, tracked=True)
+            state = states.get(kid, 2)          # assume measured if unreported
+            js[joint] = JointSample(
+                x=float(x), y=float(y), z=float(z),
+                confidence=0.95 if state == 2 else 0.45,
+                tracked=(state == 2))
         if not js:
             return None
+
+        # Everything the sensor knows that is not a position. Dropping these
+        # was what left the grasp games and all three neck games dead on real
+        # hardware while they worked in the built-in simulator.
+        extras: dict = {}
+        for key, name in ((self._HEAD_QUAT, "quat_head"),
+                          (self._NECK_QUAT, "quat_neck"),
+                          (self._SPINE_QUAT, "quat_spine_shoulder")):
+            q = joints_by_id.get(key)
+            if q is not None and len(q) == 4:
+                extras[name] = [float(v) for v in q]
+        for key, name in ((self._HAND_L, "hand_left"), (self._HAND_R, "hand_right")):
+            hs = joints_by_id.get(key)
+            if hs is not None and len(hs) == 2:
+                extras[name] = [int(hs[0]), int(hs[1])]
+
         return SkeletonFrame(source_id=self.source_id, source_type=self.source_type,
-                             joints=js, unit="meters")
+                             joints=js, unit="meters", extras=extras)

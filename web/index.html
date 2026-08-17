@@ -89,7 +89,7 @@
   <!-- ============ GAMES PAGE ============ -->
   <main id="page-games" class="page hidden">
     <div id="game-hub">
-      <h2 class="hub-title">Exercise Games <span class="hub-count">12</span></h2>
+      <h2 class="hub-title">Exercise Games <span class="hub-count">—</span></h2>
       <p class="hub-sub">Driven by the clinical engine — only correct, validated repetitions score points.</p>
       <div id="game-cards" class="game-cards"></div>
     </div>
@@ -137,10 +137,27 @@
           <button id="ctl-fullscreen" class="ctl-btn" title="Fullscreen">⛶</button>
         </div>
         <div id="settings-pop" class="ctl-pop hidden">
+          <!-- Global controls: clinical, identical for every game. Per-game
+               controls are rendered underneath into #game-settings by
+               game_settings.js when a game is opened. -->
+          <div class="gs-global">All games</div>
           <label>Difficulty</label>
           <select id="difficulty-select"><option>Slow</option><option selected>Medium</option><option>Hard</option></select>
           <label>Side / Hand</label>
           <select id="game-side"><option>Right</option><option>Left</option><option>Both</option></select>
+          <label title="Mirror: you move left, the avatar moves left. Flip this if left/right feel reversed on your sensor.">View</label>
+          <select id="mirror-select">
+            <option value="1" selected>Mirror (move left → go left)</option>
+            <option value="0">Camera (reversed)</option>
+          </select>
+          <label title="How far you must lean or how high you must hop before the movement registers.">Motion sensitivity</label>
+          <select id="sensitivity-select">
+            <option value="1.6">High — small movements count</option>
+            <option value="1.0" selected>Normal</option>
+            <option value="0.7">Low — needs a big movement</option>
+          </select>
+          <!-- Populated per game. Empty for games that declare no settings. -->
+          <div id="game-settings"></div>
         </div>
       </div>
       <div id="game-feedback" class="feedback game-feedback">Press ▶ when you are in position.</div>
@@ -172,9 +189,14 @@
   </main>
 
 </div>
+<!-- Before avatar.js: trackedFigure() delegates to Human. -->
+<script src="human.js"></script>
 <script src="avatar.js"></script>
 <script src="fx2.js"></script>
+<!-- Before games.js: game objects reference S/GameSettings inside init(). -->
+<script src="game_settings.js"></script>
 <script src="games.js"></script>
+<script src="games_plus.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

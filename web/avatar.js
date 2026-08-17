@@ -649,9 +649,23 @@ const FIG_BONES = [
   ["SpineBase", "HipRight"], ["HipRight", "KneeRight"], ["KneeRight", "AnkleRight"], ["AnkleRight", "FootRight"],
 ];
 
+/* The live-tracked avatar. Delegates to human.js (a shaded, depth-sorted 3D
+   figure with rigid bones, One Euro smoothing and real foot-grounding) and
+   falls back to the original wooden mannequin only if that file is absent.
+   Routing it here rather than editing 27 games means every game gets the new
+   avatar, and the return shape is identical so nothing downstream changes. */
 function trackedFigure(ctx, J, opts) {
+  if (typeof Human !== "undefined") return Human.draw(ctx, J, opts);
+  return legacyTrackedFigure(ctx, J, opts);
+}
+
+function legacyTrackedFigure(ctx, J, opts) {
   if (!J || !J.SpineBase) return null;
-  const o = Object.assign({ cx: GAME_W / 2, groundY: GAME_H - 110, scale: 250, plane: "front", mirror: -1, headTurn: null, headPitch: null, headTilt: null }, opts || {});
+  // `mirror` defaults to the shared Mirror setting (fx2.js) rather than a
+  // hard-coded -1, so the mannequin and the hand-projected games can no longer
+  // disagree about which way is left. Callers may still override it.
+  const defaultMirror = (typeof Mirror !== "undefined") ? Mirror.sign : 1;
+  const o = Object.assign({ cx: GAME_W / 2, groundY: GAME_H - 110, scale: 250, plane: "front", mirror: defaultMirror, headTurn: null, headPitch: null, headTilt: null }, opts || {});
   const sc = o.scale, base = J.SpineBase;
   
   let floorY = base[1] - 0.95;

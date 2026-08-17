@@ -105,7 +105,7 @@ const appleGame = {
     emoji(ctx, "🍎", handX, handY, 52);
 
     emoji(ctx, "🧺", basketX, basketY, 80);
-    chip(ctx, `${this.apples} / ${this.goal} Apples`, basketX, basketY + 48);
+    goalChip(ctx, "Apples", this.apples, this.goal, basketX, basketY + 48);
 
     // Mannequin Avatar in Pure Side View
     if (s.joints && Object.keys(s.joints).length) {
@@ -173,7 +173,7 @@ const pedalGame = {
 
     angleGauge(ctx, 130, 240, 52, s.angle, s.target, "Knee Flexion");
     planeBadge(ctx, this.plane);
-    chip(ctx, `Bulbs Lit: ${this.lit} / ${this.goal}`, GAME_W / 2, 640);
+    goalChip(ctx, "Bulbs Lit:", this.lit, this.goal, GAME_W / 2, 640);
     label(ctx, "Bend your knee backward & forward to spin the power wheel", GAME_W / 2, 220, 24, "#e2e8f0");
   }
 };
@@ -227,7 +227,7 @@ const wingsGame = {
 
     angleGauge(ctx, 130, 160, 52, s.angle, s.target, "Abduction Angle");
     planeBadge(ctx, this.plane);
-    chip(ctx, `Bird Flaps: ${this.flaps} / ${this.goal}`, GAME_W / 2, 60);
+    goalChip(ctx, "Bird Flaps:", this.flaps, this.goal, GAME_W / 2, 60);
     label(ctx, "Raise your arm laterally out to the side (Wing Flap)", GAME_W / 2, 110, 24, "#0c4a6e");
   }
 };
@@ -264,7 +264,7 @@ const stepsGame = {
 
     angleGauge(ctx, 130, 160, 52, s.angle, s.target, "Hip Flexion");
     planeBadge(ctx, this.plane);
-    chip(ctx, `Steps: ${this.step} / ${this.goal}`, GAME_W / 2, 60);
+    goalChip(ctx, "Steps:", this.step, this.goal, GAME_W / 2, 60);
     label(ctx, "Lift your thigh forward to climb each step (Side Profile)", GAME_W / 2, 110, 24, "#ffffff");
     if (this.step > 0 && this.step % this.goal === 0) label(ctx, "SUMMIT REACHED! 🎉", GAME_W / 2, 170, 38, "#facc15");
   }
@@ -427,7 +427,7 @@ const soccerGame = {
 
     angleGauge(ctx, 130, 160, 52, s.angle, s.target, "Neck Nod Angle");
     planeBadge(ctx, this.plane);
-    chip(ctx, `Holes drilled: ${this.holes} / ${this.goal}`, GAME_W / 2, 60);
+    goalChip(ctx, "Holes drilled:", this.holes, this.goal, GAME_W / 2, 60);
     label(ctx, peck > 0.35 ? "PECK!" : "Nod your head DOWN to peck the tree",
           GAME_W / 2, GAME_H - 34, 24, "#0f172a");
   }
@@ -480,7 +480,7 @@ const metronomeGame = {
 
     angleGauge(ctx, 130, 160, 52, s.angle, s.target, "Side Tilt");
     planeBadge(ctx, this.plane);
-    chip(ctx, `Beats Kept: ${this.beats} / ${this.goal}`, GAME_W / 2, 60);
+    goalChip(ctx, "Beats Kept:", this.beats, this.goal, GAME_W / 2, 60);
     label(ctx, "Ear toward shoulder — left, then right", GAME_W / 2, 680, 22, "#e9d5ff");
   }
 };
@@ -727,7 +727,7 @@ const owlGame = {
     ], { title: "NECK ROTATION" });
 
     mocapBadge(ctx, s);
-    chip(ctx, `🦉 Sweeps completed: ${this.caught} / ${this.goal}`, GAME_W / 2, 58);
+    goalChip(ctx, "🦉 Sweeps completed:", this.caught, this.goal, GAME_W / 2, 58);
 
     const msg = this.gotLeft && this.gotRight ? "Both sides spotted — hold to bank the sweep!"
               : this.gotLeft ? "Good — now turn fully RIGHT →"
@@ -754,26 +754,50 @@ const balloonPopGame = {
   desc: "Reach out with your left or right hand to pop floating target balloons.",
   exercise: "Free Movement", tag: "Hands", plane: "Front View",
 
+  /* Per-game settings (rendered into the ⚙ panel by game_settings.js).
+     `def: null` = follow the difficulty band unless a therapist overrides it. */
+  settings: [
+    { key: "count", label: "Balloons on screen", type: "range", min: 1, max: 12, step: 1, def: null,
+      help: "Auto = follow the difficulty band. Fewer balloons suits early rehab and reduces visual load." },
+    { key: "size", label: "Balloon size", type: "range", min: 60, max: 180, step: 10, def: 100,
+      help: "Percent of normal. Larger targets need less reach accuracy." },
+    { key: "zone", label: "Reach zone", type: "select", def: "all",
+      options: [["all", "Whole screen"], ["upper", "Overhead only"], ["mid", "Shoulder height"]],
+      help: "Constrains where balloons spawn, so you can target overhead reach specifically." },
+    { key: "drift", label: "Balloon movement", type: "select", def: "float",
+      options: [["float", "Float upward"], ["still", "Hold position"]],
+      help: "Hold position removes the timing demand — useful for patients tracking slowly." },
+  ],
+
   init() {
     resetFX(); resetProjector("balloon");
     this.popped = 0; this.missedTime = 0; this.byHand = { L: 0, R: 0 };
     this.sky = Backdrops.sky();
     this.confetti = [];
     this.balloons = [];
-    // Difficulty controls how many balloons are in play at once.
-    for (let i = 0; i < GameDiff.targetCount; i++) this.balloons.push(this.spawn(i));
+    // A therapist override wins; otherwise the difficulty band decides.
+    this.nBalloons = GS.get(this, "count") ?? Math.round(GameDiff.targetCount);
+    this.sizeMul = (GS.get(this, "size") ?? 100) / 100;
+    this.zone = GS.get(this, "zone") || "all";
+    this.still = (GS.get(this, "drift") || "float") === "still";
+    for (let i = 0; i < this.nBalloons; i++) this.balloons.push(this.spawn(i));
   },
 
   spawn(i) {
     const p = BALLOON_PALETTE[i % BALLOON_PALETTE.length];
+    // Reach zone bands, as a fraction of stage height. "upper" forces the
+    // patient to reach above shoulder height, which is a different clinical
+    // target from a free reach anywhere on screen.
+    const band = { upper: [0.10, 0.34], mid: [0.34, 0.60], all: [0.18, 0.78] }[this.zone] || [0.18, 0.78];
+    const y = GAME_H * (band[0] + Math.random() * (band[1] - band[0]));
     return {
       x: 220 + Math.random() * (GAME_W - 440),
-      y: 160 + Math.random() * (GAME_H - 400),
-      // Difficulty shrinks the balloons and speeds up their drift.
-      r: (40 + Math.random() * 14) * GameDiff.targetScale,
+      y,
+      // Difficulty shrinks the balloons; the size setting scales on top.
+      r: (40 + Math.random() * 14) * GameDiff.targetScale * this.sizeMul,
       color: p.c, pts: p.pts,
-      vx: (Math.random() < 0.5 ? -1 : 1) * (0.7 + Math.random() * 0.8) * GameDiff.speed,
-      vy: -(0.5 + Math.random() * 0.7) * GameDiff.speed,
+      vx: this.still ? 0 : (Math.random() < 0.5 ? -1 : 1) * (0.7 + Math.random() * 0.8) * GameDiff.speed,
+      vy: this.still ? 0 : -(0.5 + Math.random() * 0.7) * GameDiff.speed,
       bob: Math.random() * 1000,
       born: performance.now(),
     };
@@ -1371,6 +1395,7 @@ const monsterBlasterGame = {
     resetFX(); resetProjector("blaster");
     this.score = 0; this.kills = 0; this.grasps = 0;
     this.wasClosed = { left: false, right: false };
+    this.closedFrames = { left: 0, right: 0 };
     this.stars = Backdrops.night();
     this.lasers = []; this.embers = [];
     // Difficulty sets how many monsters, how tough they are and how fast they
@@ -1416,8 +1441,10 @@ const monsterBlasterGame = {
   },
 
   /** Targeting reticle that tightens as the hand nears a monster. */
-  drawReticle(ctx, x, y, locked, closed, t) {
-    const col = closed ? "#f97316" : locked ? "#facc15" : "#38bdf8";
+  drawReticle(ctx, x, y, locked, closed, t, known = true) {
+    // Grey when the sensor can't classify the hand, so an untracked hand is
+    // visibly different from a deliberately open one.
+    const col = !known ? "#64748b" : closed ? "#f97316" : locked ? "#facc15" : "#38bdf8";
     const r = locked ? 46 : 62;
     const spin = t / (locked ? 340 : 900);
     ctx.save(); ctx.translate(x, y);
@@ -1483,14 +1510,26 @@ const monsterBlasterGame = {
       const [hx, hy] = screenPt;
       const cannonY = GAME_H - 92;
 
-      // grasp state: engine handState first, fingertip distance as fallback
-      let closed = false;
+      // Grasp comes from the engine, which prefers the Kinect's own hand
+      // classifier. "unknown" means the sensor could not tell — treat that as
+      // DO NOT FIRE, never as closed.
+      //
+      // The old client-side fallback (fingertip distance < 0.10 m) is gone on
+      // purpose: HandTip is almost always an *inferred* joint and the SDK puts
+      // an inferred tip on top of the hand, so that distance was ~0 and the
+      // cannon fired permanently and could not be released.
       const hs = s.handState || {};
-      if (hs[sideName] === "closed") closed = true;
-      else if (hs[sideName] === "open") closed = false;
-      else if (tipPt && jointPt) {
-        closed = Math.hypot(tipPt[0] - jointPt[0], tipPt[1] - jointPt[1], tipPt[2] - jointPt[2]) < 0.10;
-      }
+      const st = hs[sideName];
+      const rawClosed = st === "closed";
+      const known = st === "closed" || st === "open";
+
+      // Require the fist to read closed for two CONSECUTIVE frames before it
+      // counts. A single noisy frame from the hand classifier would otherwise
+      // fire a shot the patient never intended, and with an open hand resting
+      // over a monster that reads as the cannon firing by itself.
+      this.closedFrames[sideName] = rawClosed ? (this.closedFrames[sideName] || 0) + 1 : 0;
+      const closed = known && this.closedFrames[sideName] >= 2;
+
       if (closed && !this.wasClosed[sideName]) this.grasps++;
       this.wasClosed[sideName] = closed;
 
@@ -1503,8 +1542,18 @@ const monsterBlasterGame = {
       }
       const locked = target && best < 88 * GameDiff.tolerance;
 
-      this.drawReticle(ctx, hx, hy, locked, closed, t);
+      this.drawReticle(ctx, hx, hy, locked, closed, t, known);
       this.drawCannon(ctx, cannonX, cannonY, hx, hy, closed && locked);
+
+      // Tell the patient exactly why nothing is happening, rather than
+      // leaving them waving an open hand at a monster wondering why.
+      const why = !known ? "HAND NOT SEEN"
+                : !closed ? "OPEN — CLOSE YOUR FIST"
+                : !locked ? "CLOSED — MOVE OVER A MONSTER"
+                : "FIRING";
+      const whyCol = !known ? "#64748b" : !closed ? "#38bdf8"
+                   : !locked ? "#facc15" : "#f97316";
+      label(ctx, why, hx, hy + 72, 15, whyCol);
 
       if (locked && closed) {
         // Damage per frame is fixed, so higher toughness = must hold the fist
@@ -1615,6 +1664,10 @@ const RUN_LANE_W = 210;        // lane separation at the player's depth (px)
 const RUN_HORIZON = 250;       // vanishing point Y
 const RUN_PLAYER_Y = GAME_H - 118;
 const RUN_DEPTH_K = 3.4;       // perspective falloff
+/* Minimum depth separation between hazards (0..1 of the track). At 0.42 the
+   next hazard cannot appear until the previous one is ~40% of the way in,
+   which guarantees a reachable gap and stops obstacles arriving abreast. */
+const RUN_MIN_GAP = 0.42;
 
 /** Perspective factor for a normalized depth d (0 = at the player, 1 = horizon). */
 const runPersp = (d) => 1 / (1 + Math.max(0, d) * RUN_DEPTH_K);
@@ -1624,10 +1677,28 @@ const runnerGame = {
   desc: "Endless runner steered with your whole body — lean left/right to switch lanes and jump the barriers. Three hearts.",
   exercise: "Endless Runner", tag: "Full Body", plane: "Front View",
 
+  /* The only game in the suite with a fail state, so its settings are mostly
+     about how forgiving that fail state is. A patient who loses all three
+     hearts in 20 s disengages; "no fail" keeps a frail patient moving. */
+  settings: [
+    { key: "lives", label: "Hearts", type: "range", min: 1, max: 9, step: 1, def: 3,
+      help: "How many collisions before the run ends." },
+    { key: "nofail", label: "No-fail mode", type: "toggle", def: false,
+      help: "Collisions still flash and are counted in the report, but the run never ends." },
+    { key: "obstacles", label: "Obstacle types", type: "select", def: "all",
+      options: [["all", "Lean + jump + squat"], ["lean", "Lean only"], ["leanjump", "Lean + jump"]],
+      help: "Restrict to the movements this patient is cleared to perform. Squats are the usual first exclusion." },
+    { key: "speed", label: "Run speed", type: "range", min: 50, max: 150, step: 10, def: 100,
+      help: "Percent of the difficulty band's speed. Lower gives more reaction time." },
+  ],
+
   init() {
     resetFX(); resetProjector("runner");
-    this.lives = 3;
-    this.maxLives = 3;
+    this.noFail = !!GS.get(this, "nofail");
+    this.maxLives = GS.get(this, "lives") ?? 3;
+    this.lives = this.maxLives;
+    this.allowed = GS.get(this, "obstacles") || "all";
+    this.speedMul = (GS.get(this, "speed") ?? 100) / 100;
     this.dist = 0;
     this.coins = 0;
     this.cleared = { jump: 0, dodge: 0 };
@@ -1657,14 +1728,30 @@ const runnerGame = {
     return RUN_HORIZON + (RUN_PLAYER_Y - RUN_HORIZON) * runPersp(d);
   },
 
+  /** Depth of the closest-to-spawn hazard, used to keep hazards apart. */
+  nearestObstacleDepth() {
+    let far = -1;
+    for (const o of this.obstacles) if (o.kind !== "coin" && o.d > far) far = o.d;
+    return far;
+  },
+
   spawn() {
-    // Weighted so every gesture keeps getting practised.
-    // Only two obstacle types now: hop it, or change lane around it.
+    // Never let two hazards sit close together in depth. Without this they
+    // bunched up side by side across the lanes and there was simply nowhere
+    // to go — the player lost hearts to a situation no movement could have
+    // solved, which reads as broken rather than hard.
+    if (this.nearestObstacleDepth() > 1 - RUN_MIN_GAP) return;
+
+    // Only two obstacle types: hop it ("barrier"), or change lane around it
+    // ("block"). The obstacle-types setting can exclude the jump, for a
+    // patient cleared to weight-shift but not to leave the floor.
+    const jumpOK = this.allowed !== "lean";
     const roll = Math.random();
-    const kind = roll < 0.5 ? "barrier" : "block";
+    const kind = (jumpOK && roll < 0.5) ? "barrier" : "block";
     const lane = RUN_LANES[Math.floor(Math.random() * 3)];
     this.obstacles.push({ kind, lane, d: 1, hit: false, scored: false });
-    // A coin trail in a different lane, to reward committing to a lane change
+
+    // A coin trail in a DIFFERENT lane, rewarding a committed lane change.
     if (Math.random() < 0.5) {
       const free = RUN_LANES.filter(l => l !== lane);
       const cl = free[Math.floor(Math.random() * free.length)];
@@ -1781,11 +1868,13 @@ const runnerGame = {
     const tracked = !!(g && g.tracked);
 
     /* ---- speed ramps with distance, scaled by difficulty ---- */
-    const speed = (0.42 + Math.min(0.55, this.dist / 4200)) * GameDiff.speed;
+    const speed = (0.42 + Math.min(0.55, this.dist / 4200)) * GameDiff.speed * (this.speedMul ?? 1);
 
     /* ---- read the engine's gesture state ---- */
     if (tracked && !this.over) {
-      this.targetLane = g.lane;
+      // Route the engine's lane through the same Mirror setting every other
+      // game uses, so leaning left always moves the runner left.
+      this.targetLane = Mirror.lane(g.lane);
       // rising edge of the jump -> commit a fixed airtime, so a quick hop
       // still clears the hurdle even if the sensor only sees it briefly
       if (g.jump && !this.prevJump && this.airborne <= 0) {
@@ -1812,7 +1901,7 @@ const runnerGame = {
     if (!this.over && tracked) {
       this.dist += speed * 60 * dt;
       this.spawnAcc += dt * GameDiff.spawnRate * (0.85 + speed * 0.6);
-      const gap = 1.05;
+      const gap = 1.6;   // seconds between spawn attempts (was 1.05)
       if (this.spawnAcc >= gap) { this.spawnAcc = 0; this.spawn(); }
 
       for (const o of this.obstacles) o.d -= speed * dt * 0.62;
@@ -1842,12 +1931,16 @@ const runnerGame = {
           Splash.ring(this.laneX(o.lane, 0), this.depthY(0) - 70, "#4ade80", 120);
         } else if (this.invuln <= 0) {
           // ---- took a hit ----
-          this.lives--;
+          // No-fail still counts and shows the collision (the report needs an
+          // honest count) but never takes the last heart, so the run continues.
+          this.collisions = (this.collisions || 0) + 1;
+          if (!this.noFail) this.lives--;
           this.invuln = 1.6;
           this.hitFlash = 1;
           Combo.break_();
           Shake.kick(22);
-          Splash.burst(this.laneX(o.lane, 0), this.depthY(0) - 70, "-1 ❤️", "#f43f5e", 18);
+          Splash.burst(this.laneX(o.lane, 0), this.depthY(0) - 70,
+                       this.noFail ? "HIT" : "-1 ❤️", "#f43f5e", 18);
           if (typeof Sound !== "undefined" && Sound.miss) Sound.miss();
           if (this.lives <= 0) {
             this.over = true;
@@ -1974,10 +2067,11 @@ const runnerGame = {
 };
 
 
-/* ---------------- registry (12 active games) ---------------- */
+/* ---------------- registry (12 original + Plus games merge in games_plus.js) ---------------- */
 const GAMES = [
   appleGame, pedalGame, wingsGame, stepsGame,
   soccerGame, metronomeGame, owlGame,
   balloonPopGame, goalkeeperGame, sitToStandGame, monsterBlasterGame,
   runnerGame
 ];
+// games_plus.js appends 15 more into GAMES after this file loads.

@@ -10,13 +10,20 @@ Clinical references:
   * Normative AROM per joint: AAOS (American Academy of Orthopaedic Surgeons).
   * Limb Symmetry Index (LSI) >= 90% is the common "symmetric" threshold; it is
     one input, not a verdict.
-  * ~5 deg is used as a pragmatic minimal-meaningful ROM change for trend labels.
+  * Trend labels are gated on the joint's MINIMAL DETECTABLE CHANGE (see
+    clinical_metrics.MDC_DEG), not a flat threshold: a difference smaller than
+    MDC cannot be distinguished from measurement error.
 """
 from __future__ import annotations
 
 import csv
 import io
 from datetime import datetime
+
+try:
+    from intended_use import REPORT_FOOTER as _SCOPE_FOOTER, BANNER as _SCOPE_BANNER
+except Exception:                                   # pragma: no cover
+    _SCOPE_FOOTER = _SCOPE_BANNER = ""
 
 # AAOS normative active range of motion (degrees) per exercise.
 NORMATIVE_ROM = {
@@ -26,7 +33,17 @@ NORMATIVE_ROM = {
     "Hip Internal-External Rotation": 45, "Neck Flexion-Extension": 45,
     "Neck Lateral Flexion": 45, "Neck Rotation": 60,
 }
-MEANINGFUL_ROM_DELTA = 5.0   # deg; below this we call the trend "stable"
+# Below the joint's minimal detectable change a difference is measurement
+# error, not progress. A single flat 5 deg rule for every joint was wrong:
+# real MDC is joint- and motion-specific (about 8 deg at the shoulder, 6.3 deg
+# for knee flexion), and calling a 5 deg shoulder change "improving" tells a
+# clinician something the measurement cannot support.
+try:
+    from clinical_metrics import mdc_for as _mdc_for
+except Exception:                                  # pragma: no cover
+    def _mdc_for(_name):
+        return 8.0
+MEANINGFUL_ROM_DELTA = 5.0   # retained only as a legacy fallback
 LSI_TARGET = 90.0            # percent
 
 
@@ -48,10 +65,16 @@ def _side_of(s):
     return "Right"
 
 
-def _trend(delta):
-    if delta >= MEANINGFUL_ROM_DELTA:
+def _trend(delta, exercise_name=None):
+    """Trend label, gated on the joint's minimal detectable change.
+
+    Anything inside +/- MDC is reported as stable, because the measurement
+    cannot distinguish it from noise.
+    """
+    mdc = _mdc_for(exercise_name) if exercise_name else MEANINGFUL_ROM_DELTA
+    if delta >= mdc:
         return "improving"
-    if delta <= -MEANINGFUL_ROM_DELTA:
+    if delta <= -mdc:
         return "declining"
     return "stable"
 
@@ -87,7 +110,7 @@ def _exercise_block(name, sessions):
     valid_pct = round(_num(last.get("success_rate")), 0)
     comp = sum(int(_num(s.get("compensated_reps"))) for s in sessions)
 
-    trend = _trend(delta)
+    trend = _trend(delta, name)
     parts = [f"AROM {trend} — {first_rom:.0f}° to {last_rom:.0f}° "
              f"({'+' if delta >= 0 else ''}{delta:.0f}°"
              + (f", {'+' if pct_change >= 0 else ''}{pct_change:.0f}%" if first_rom else "")
@@ -120,6 +143,7 @@ def _exercise_block(name, sessions):
         "compensated_total": comp,
         "symmetry": symmetry,
         "trend": trend,
+        "mdc_deg": round(_mdc_for(name), 1),
         "interpretation": " ".join(parts),
         "series": [{"date": s.get("date_time"), "rom": round(_num(s.get("rom")), 1),
                     "reps": int(_num(s.get("reps_count"))),
@@ -161,7 +185,8 @@ def build_patient_report(db, patient_id):
         "date_range": [dates[0], dates[-1]] if dates else None,
         "overall": overall,
         "exercises": exercises,
-        "disclaimer": "Objective data to support — not replace — clinical judgement.",
+        "disclaimer": _SCOPE_FOOTER or "Objective data to support — not replace — clinical judgement.",
+        "scope_banner": _SCOPE_BANNER,
     }
 
 

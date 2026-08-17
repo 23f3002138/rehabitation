@@ -33,9 +33,13 @@
   patterns. No Kinect and no backend needed.
 </p>
 
+<!-- Must load before avatar.js: trackedFigure() delegates to Human. -->
+<script src="human.js"></script>
 <script src="avatar.js"></script>
 <script src="fx2.js"></script>
+<script src="game_settings.js"></script>
 <script src="games.js"></script>
+<script src="games_plus.js"></script>
 <script>
 const cv = document.getElementById("c"), ctx = cv.getContext("2d");
 let cur = null, speed = 1, graspMode = "auto";

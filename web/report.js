@@ -16,21 +16,58 @@ async function loadPatients() {
 function badge(trend) {
   return `<span class="badge b-${trend}">${trend}</span>`;
 }
-function sparkline(series) {
+/**
+ * Session-over-session ROM trend, with the joint's MINIMAL DETECTABLE CHANGE
+ * drawn as a shaded band around the first session.
+ *
+ * The band is the whole point. Without it a clinician sees a rising line and
+ * concludes the patient improved, when the rise may be entirely inside
+ * goniometric measurement error (5-10 deg depending on the joint). Anything
+ * that stays inside the grey band is NOT a demonstrable change.
+ */
+function sparkline(series, mdc) {
   const roms = series.map(s => s.rom);
   if (roms.length < 2) return "";
-  const w = 260, h = 44, pad = 4;
-  const mn = Math.min(...roms), mx = Math.max(...roms), rng = (mx - mn) || 1;
-  const pts = series.map((s, i) => {
-    const x = pad + (w - 2 * pad) * (i / (series.length - 1));
-    const y = h - pad - (h - 2 * pad) * ((s.rom - mn) / rng);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  }).join(" ");
+  const w = 420, h = 132, L = 40, R = 12, T = 12, B = 26;
+  const pw = w - L - R, ph = h - T - B;
+
+  const base = roms[0];
+  const band = mdc || 8;
+  let mn = Math.min(...roms, base - band * 1.3);
+  let mx = Math.max(...roms, base + band * 1.3);
+  const rng = (mx - mn) || 1;
+  const X = i => L + pw * (i / (series.length - 1));
+  const Y = v => T + ph * (1 - (v - mn) / rng);
+
+  const pts = series.map((s, i) => `${X(i).toFixed(1)},${Y(s.rom).toFixed(1)}`).join(" ");
   const last = series[series.length - 1];
-  return `<svg class="spark" width="${w}" height="${h}">
-    <polyline fill="none" stroke="#0e7490" stroke-width="2" points="${pts}"/>
-    ${series.map((s,i)=>{const x=pad+(w-2*pad)*(i/(series.length-1));const y=h-pad-(h-2*pad)*((s.rom-mn)/rng);return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2.5" fill="#0e7490"/>`;}).join("")}
-  </svg><div style="font-size:11px;color:#5b6b7c">ROM per session (° ) — latest ${last.rom}°</div>`;
+  const delta = +(last.rom - base).toFixed(1);
+  const real = Math.abs(delta) >= band;
+
+  return `<svg class="spark" width="${w}" height="${h}" role="img"
+      aria-label="Range of motion per session">
+    <rect x="${L}" y="${T}" width="${pw}" height="${ph}" fill="#fbfdff" stroke="#dbe4ef"/>
+    <!-- measurement-error band around the first session -->
+    <rect x="${L}" y="${Y(base + band).toFixed(1)}" width="${pw}"
+          height="${(Y(base - band) - Y(base + band)).toFixed(1)}"
+          fill="#94a3b8" fill-opacity=".16"/>
+    <line x1="${L}" y1="${Y(base).toFixed(1)}" x2="${L + pw}" y2="${Y(base).toFixed(1)}"
+          stroke="#94a3b8" stroke-dasharray="5 4"/>
+    <text x="${L + pw - 4}" y="${(Y(base + band) - 4).toFixed(1)}" text-anchor="end"
+          style="font-size:9px;fill:#64748b">measurement error ±${band}°</text>
+    <polyline fill="none" stroke="#0e7490" stroke-width="2.5" points="${pts}"/>
+    ${series.map((s, i) => `<circle cx="${X(i).toFixed(1)}" cy="${Y(s.rom).toFixed(1)}" r="3.5"
+        fill="${Math.abs(s.rom - base) >= band ? "#0e7490" : "#94a3b8"}"/>`).join("")}
+    <text x="${L - 6}" y="${Y(mx).toFixed(1)}" text-anchor="end" style="font-size:9px;fill:#94a3b8">${mx.toFixed(0)}°</text>
+    <text x="${L - 6}" y="${Y(mn).toFixed(1)}" text-anchor="end" style="font-size:9px;fill:#94a3b8">${mn.toFixed(0)}°</text>
+    <text x="${L}" y="${h - 8}" style="font-size:9px;fill:#94a3b8">first</text>
+    <text x="${L + pw}" y="${h - 8}" text-anchor="end" style="font-size:9px;fill:#94a3b8">latest</text>
+  </svg>
+  <div style="font-size:11px;color:#5b6b7c">
+    ROM per session — latest <b>${last.rom}°</b>, change ${delta >= 0 ? "+" : ""}${delta}°.
+    <b style="color:${real ? "#158a4f" : "#8a6d1f"}">
+      ${real ? "Exceeds" : "Within"} the ±${band}° measurement error${real ? "" : " — not a demonstrable change"}.</b>
+  </div>`;
 }
 
 function exerciseCard(e) {
@@ -51,7 +88,7 @@ function exerciseCard(e) {
       <div class="chip"><div class="k">DIFFICULTY</div><div class="v" style="font-size:14px">${e.difficulty_last}</div></div>
       ${sym}
     </div>
-    ${sparkline(e.series)}
+    ${sparkline(e.series, e.mdc_deg)}
     <p class="interp">${e.interpretation}</p>
   </div>`;
 }

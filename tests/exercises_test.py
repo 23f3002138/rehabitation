@@ -724,6 +724,59 @@ class TestPostureGestures(unittest.TestCase):
         self.assertIn('"Endless Runner"', src)
         self.assertIn('endless_runner', src)
 
+    # ---- sensitivity ----
+    def test_sensitivity_changes_the_lean_required(self):
+        def needed(sens):
+            for d in [x * 0.5 for x in range(0, 80)]:
+                if EX.compute_posture_gestures(self._body(lean_deg=d),
+                                               self.calib, None, sens)["lane"] == 1:
+                    return d
+            return None
+        high, normal, low = needed(1.6), needed(1.0), needed(0.7)
+        self.assertLess(high, normal, "high sensitivity must need LESS lean")
+        self.assertGreater(low, normal, "low sensitivity must need MORE lean")
+
+    def test_sensitivity_is_clamped(self):
+        for s in (0, -5, 99):
+            g = EX.compute_posture_gestures(self._body(lean_deg=20), self.calib, None, s)
+            self.assertIn(g["lane"], (-1, 0, 1))
+
+    # ---- jump robustness ----
+    def test_jump_fires_on_ankle_lift_when_hips_also_rise(self):
+        """A jump that the spine estimate under-reads must still register."""
+        j = self._body(dy=0.03)
+        for A in (EX.ANKLE_LEFT, EX.ANKLE_RIGHT):
+            x, y, z = j[A]
+            j[A] = (x, y + 0.06, z)          # feet clearly off the floor
+        self.assertTrue(EX.compute_posture_gestures(j, self.calib, None, 1.0)["jump"])
+
+    def test_squat_is_never_read_as_a_jump(self):
+        """Bending the knees lifts the ankles too. Without a hips-rising gate
+        a squat registers as a jump — and a jump cancels a crouch, so the
+        patient's squat would be scored as the opposite gesture."""
+        for kw in (dict(knee=120), dict(dy=-0.08), dict(dy=-0.08, knee=110)):
+            g = EX.compute_posture_gestures(self._body(**kw), self.calib, None, 1.0)
+            self.assertFalse(g["jump"], f"{kw} must not be a jump")
+            self.assertTrue(g["crouch"], f"{kw} must be a crouch")
+
+    def test_take_off_velocity_catches_the_jump_early(self):
+        """The peak of a hop is the worst-tracked instant, so take-off has to
+        be enough on its own."""
+        prev = EX.compute_posture_gestures(self._body(), self.calib, None, 1.0)
+        g = EX.compute_posture_gestures(self._body(dy=0.028), self.calib, prev, 1.0)
+        self.assertTrue(g["jump"])
+
+    def test_standing_still_is_never_a_jump(self):
+        prev = EX.compute_posture_gestures(self._body(), self.calib, None, 1.0)
+        for _ in range(10):
+            g = EX.compute_posture_gestures(self._body(), self.calib, prev, 1.0)
+            self.assertFalse(g["jump"])
+            self.assertFalse(g["crouch"])
+            prev = g
+
+    def test_calibration_records_a_foot_baseline(self):
+        self.assertIn("ankle_y", self.calib)
+
     def test_runner_is_a_detectorless_session(self):
         import game_server
         self.assertIn("Endless Runner", game_server.FREE_MOVEMENT_EXERCISES)

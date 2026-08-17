@@ -35,6 +35,7 @@ import os
 from datetime import datetime
 
 import exercises as EX
+import intended_use as IU
 
 # AAOS normative active range of motion (degrees).
 NORMATIVE_ROM = {
@@ -73,7 +74,9 @@ TRACK_GOOD = 0.95
 TRACK_FAIR = 0.80
 
 # Games with no measurable joint angle — reported on activity, not ROM.
-WHOLE_BODY_EXERCISES = ("Free Movement", "Endless Runner")
+WHOLE_BODY_EXERCISES = (
+    "Free Movement", "Endless Runner", "Balance Control", "Jump Training",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +248,14 @@ def analyse(session, frame_log, joint_log, rep_history):
 
     worst = min((q["tracked_pct"] for q in quality), default=100.0)
 
+    # Published movement-quality metrics, aggregated across repetitions.
+    try:
+        import clinical_metrics as CM
+        quality_metrics = CM.summarise_reps(rep_history)
+        mdc = CM.mdc_for(exercise)
+    except Exception:
+        quality_metrics, mdc = {}, 8.0
+
     # Bilateral summary, when the session recorded per-side angles.
     bilateral = None
     lefts = [r["angleLeft"] for r in frame_log if r.get("angleLeft") is not None]
@@ -273,6 +284,7 @@ def analyse(session, frame_log, joint_log, rep_history):
         "met_target": met_target, "side_detail": side_detail,
         "norm_basis": round(norm_basis, 1), "norm_note": norm_note,
         "bilateral": bilateral,
+        "quality_metrics": quality_metrics, "mdc": mdc,
         "normative": norm, "pct_normative": pct_norm,
         "n_reps": len(rep_history), "valid_reps": valid,
         "compensated_reps": compensated,
@@ -338,18 +350,29 @@ def analyse_wholebody(session, frame_log, joint_log):
             com_x.append(num / tot)
     sway_cm = round((max(com_x) - min(com_x)) * 100, 1) if len(com_x) > 5 else 0.0
 
-    # Gesture activity (Endless Runner). Counted on rising edges.
-    jumps = crouches = lane_changes = 0
+    # Gesture activity — prefer rising-edge flags logged by MotionTracker
+    # (accurate for Plus games); fall back to level-edge counting for older logs.
+    jumps = crouches = lane_changes = holds = scarecrows = 0
     prev_j = prev_c = False
     prev_lane = 0
     leans = []
     for r in frame_log:
-        j, c = bool(r.get("jump")), bool(r.get("crouch"))
-        if j and not prev_j:
-            jumps += 1
-        if c and not prev_c:
-            crouches += 1
-        prev_j, prev_c = j, c
+        if "jumpEdge" in r or "crouchEdge" in r:
+            if r.get("jumpEdge"):
+                jumps += 1
+            if r.get("crouchEdge"):
+                crouches += 1
+        else:
+            j, c = bool(r.get("jump")), bool(r.get("crouch"))
+            if j and not prev_j:
+                jumps += 1
+            if c and not prev_c:
+                crouches += 1
+            prev_j, prev_c = j, c
+        if r.get("holdReady"):
+            holds += 1
+        if r.get("scarecrowReady"):
+            scarecrows += 1
         ln = r.get("lane", 0)
         if ln != prev_lane:
             lane_changes += 1
@@ -360,10 +383,13 @@ def analyse_wholebody(session, frame_log, joint_log):
     times = [r["t"] for r in frame_log]
     gap_pct, _ = tracking_gaps(frame_log)
     quality = joint_tracking_quality(joint_log, exercise, session.get("side", "Right"))
+    gm = session.get("game_metrics") or {}
 
     return {
         "whole_body": True,
         "exercise": exercise, "side": session.get("side", "Right"),
+        "game": session.get("game") or "",
+        "game_metrics": gm,
         "definition": EX.angle_definition(exercise, session.get("side", "Right")),
         "frames": len(frame_log),
         "duration": round(times[-1], 1) if times else 0.0,
@@ -371,12 +397,12 @@ def analyse_wholebody(session, frame_log, joint_log):
         "env_left": envL, "env_right": envR,
         "lsi": lsi, "sway_cm": sway_cm,
         "jumps": jumps, "crouches": crouches, "lane_changes": lane_changes,
+        "holds": holds, "scarecrows": scarecrows,
         "lean_min": round(min(leans), 1) if leans else None,
         "lean_max": round(max(leans), 1) if leans else None,
         "leans": leans, "times": times,
         "quality": quality, "gap_pct": gap_pct,
         "worst_tracking": min((q["tracked_pct"] for q in quality), default=100.0),
-        # frames where each hand was above shoulder height — overhead reaching
         "overhead_left": _overhead_fraction(frames, "WristLeft"),
         "overhead_right": _overhead_fraction(frames, "WristRight"),
     }
@@ -421,13 +447,33 @@ def interpret_wholebody(a):
                           f"over the session — an indication of postural stability "
                           f"during the task, not a balance test."))
 
-    if a["jumps"] or a["crouches"] or a["lane_changes"]:
+    if a["jumps"] or a["crouches"] or a["lane_changes"] or a.get("holds") or a.get("scarecrows"):
         out.append(("good", f"Whole-body movements performed: {a['jumps']} jumps, "
                             f"{a['crouches']} squats, {a['lane_changes']} trunk "
-                            f"lean transitions."))
+                            f"lean transitions"
+                            + (f", {a['holds']} end-range holds" if a.get("holds") else "")
+                            + (f", {a['scarecrows']} bilateral holds" if a.get("scarecrows") else "")
+                            + "."))
     if a["lean_min"] is not None:
         out.append(("good", f"Lateral trunk lean ranged {a['lean_min']}° to "
                             f"{a['lean_max']}° (negative = left, positive = right)."))
+
+    gm = a.get("game_metrics") or {}
+    if gm:
+        hits = gm.get("hits")
+        acc = gm.get("accuracy")
+        kind = gm.get("score_kind") or "task successes"
+        if hits is not None:
+            msg = f"Game task '{kind}': {hits} successes"
+            if acc is not None:
+                msg += f" ({acc * 100:.0f}% accuracy)"
+            if gm.get("falls") is not None:
+                msg += f", {gm['falls']} balance losses"
+            if gm.get("distance_m") is not None:
+                msg += f", distance {gm['distance_m']} m"
+            if gm.get("altitude_m") is not None:
+                msg += f", altitude {gm['altitude_m']} m"
+            out.append(("good", msg + "."))
 
     if a["worst_tracking"] < TRACK_FAIR * 100:
         out.append(("bad", f"Measurement confidence is LOW: a required joint was "
@@ -446,13 +492,13 @@ def interpret_wholebody(a):
 def wholebody_chart_svg(a, w=980, h=300):
     """The chart must match the task.
 
-    Endless Runner is a trunk-control task, so the lean trace over time is the
-    clinically interesting picture. The reaching games (balloons, goalkeeper,
-    blaster) are workspace tasks — lean is incidental there, and what the
-    therapist wants to see is how much space each hand actually covered.
+    Endless Runner / Balance Control are trunk-control tasks → lean trace.
+    Jump Training → lean is incidental; show jump/crouch event markers on a
+    simple activity timeline when lean data is sparse.
+    Reaching games → reach envelopes.
     """
-    is_runner = a["exercise"] == "Endless Runner"
-    if is_runner and a["leans"] and len(a["leans"]) > 5:
+    is_lean_task = a["exercise"] in ("Endless Runner", "Balance Control")
+    if is_lean_task and a["leans"] and len(a["leans"]) > 5:
         ts, vals = a["times"][:len(a["leans"])], a["leans"]
         L, R, T, B = 62, 22, 22, 40
         pw, ph = w - L - R, h - T - B
@@ -521,14 +567,22 @@ def render_wholebody_html(session, a, notes):
     patient = session.get("patient") or "(not recorded)"
     band = ("bad" if a["worst_tracking"] < TRACK_FAIR * 100 else
             "warn" if a["gap_pct"] > 10 else "good")
+    gm = a.get("game_metrics") or {}
+    game_lbl = _esc(a.get("game") or a["exercise"])
 
     kpi = [
         ("Hand path L / R", f"{a['path_left_m']:.1f} / {a['path_right_m']:.1f} m"),
         ("Limb symmetry", f"{a['lsi']:.0f}%" if a["lsi"] is not None else "—"),
         ("CoM sway (ML)", f"{a['sway_cm']:.0f} cm"),
-        ("Whole-body moves", f"{a['jumps'] + a['crouches'] + a['lane_changes']}"),
+        ("Whole-body moves",
+         f"{a['jumps'] + a['crouches'] + a['lane_changes'] + a.get('holds', 0)}"),
         ("Duration", f"{a['duration']:.0f}s"),
     ]
+    if gm.get("hits") is not None:
+        kpi.insert(0, ("Task successes", str(gm["hits"])))
+    if gm.get("accuracy") is not None:
+        kpi.insert(1, ("Task accuracy", f"{float(gm['accuracy']) * 100:.0f}%"))
+
     q_rows = "".join(
         f"<tr><td>{_esc(q['joint'])}</td>"
         f"<td><span class='pill p-{q['role']}'>{q['role']}</span></td>"
@@ -541,11 +595,27 @@ def render_wholebody_html(session, a, notes):
             ("Jumps (hip rise)", a["jumps"]),
             ("Squats / crouches", a["crouches"]),
             ("Trunk-lean transitions", a["lane_changes"]),
+            ("End-range holds", a.get("holds", 0)),
+            ("Bilateral holds", a.get("scarecrows", 0)),
             ("Lean range", f"{a['lean_min']}° to {a['lean_max']}°"
                            if a["lean_min"] is not None else "—"),
             ("Left hand above shoulder", f"{a['overhead_left']:.0f}% of frames"),
             ("Right hand above shoulder", f"{a['overhead_right']:.0f}% of frames"),
         ])
+
+    gm_rows = ""
+    if gm:
+        pairs = [(k, v) for k, v in gm.items()
+                 if k != "score_kind" and v is not None]
+        if pairs:
+            gm_rows = (
+                "<h2>Game task metrics</h2><table>"
+                "<thead><tr><th>Measure</th><th class='num'>Value</th></tr></thead>"
+                "<tbody>"
+                + "".join(
+                    f"<tr><td>{_esc(k)}</td><td class='num'>{_esc(v)}</td></tr>"
+                    for k, v in pairs)
+                + "</tbody></table>")
 
     notes_html = "".join(f"<div class='note {k}'>{_esc(t)}</div>" for k, t in notes)
 
@@ -558,8 +628,9 @@ def render_wholebody_html(session, a, notes):
   <button onclick="history.back()">← Back</button>
 </div>
 <div class="sheet">
+  {f'<div class="scope">{_esc(IU.BANNER)}</div>' if IU.BANNER else ''}
   <h1>Whole-Body Activity Report</h1>
-  <p class="sub">{ex} · {_esc(when)}</p>
+  <p class="sub">{game_lbl} · {ex} · {_esc(when)}</p>
 
   <div class="meta">
     <div><div class="k">Patient</div><div class="v">{_esc(patient)}</div></div>
@@ -570,7 +641,9 @@ def render_wholebody_html(session, a, notes):
 
   <div class="note {band}"><b>Whole-body activity session</b> — this task has no
     single joint angle, so it is reported on movement volume, symmetry and
-    postural control rather than range of motion.</div>
+    postural control rather than range of motion. Task successes come from the
+    game; path / sway / gesture counts are computed from the joint log and
+    cannot be faked by the client.</div>
 
   <h2>What was measured</h2>
   <p style="margin:0;color:#475569">{_esc(a['definition'])}</p>
@@ -582,6 +655,8 @@ def render_wholebody_html(session, a, notes):
 
   <h2>Movement profile</h2>
   {wholebody_chart_svg(a)}
+
+  {gm_rows}
 
   <h2>Activity breakdown</h2>
   <table><thead><tr><th>Measure</th><th class="num">Value</th></tr></thead>
@@ -598,7 +673,8 @@ def render_wholebody_html(session, a, notes):
     Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} from {a['frames']}
     recorded frames by the Kinect Rehabilitation Suite. Limb Symmetry Index
     threshold (≥{LSI_TARGET:.0f}%) is a common clinical reference, not a
-    diagnosis. This report supports, and does not replace, clinical judgement.
+    diagnosis.
+    {f'<div class="scope-foot">{_esc(IU.REPORT_FOOTER)}</div>' if IU.REPORT_FOOTER else ''}
   </div>
 </div></body></html>"""
 
@@ -695,6 +771,28 @@ def interpret(a):
             out.append(("warn", f"The {weak} side is the limiting limb in this "
                                 f"session. Below ~90% symmetry is commonly treated "
                                 f"as a meaningful side-to-side difference."))
+
+    # Movement quality, from the published metrics rather than an ad-hoc score.
+    qm = a.get("quality_metrics") or {}
+    if qm.get("sparc_mean") is not None:
+        try:
+            import clinical_metrics as CM
+            band, detail = CM.interpret_smoothness(qm["sparc_mean"], qm.get("ldlj_mean"))
+        except Exception:
+            band, detail = "warn", ""
+        lvl = {"good": "good", "fair": "warn", "poor": "bad"}.get(band, "warn")
+        out.append((lvl, f"Movement quality across {qm.get('n_reps_assessed', 0)} "
+                         f"repetitions: {detail}. SPARC is duration-independent, so "
+                         f"a slower performance is not penalised; compare it against "
+                         f"this patient's own previous sessions."))
+
+    # The measurement-error floor. Stating this stops a sub-MDC difference
+    # between sessions being read as progress.
+    if a.get("mdc"):
+        out.append(("warn", f"Measurement-error floor for this joint is about "
+                            f"±{a['mdc']:.1f}°. A change smaller than that between "
+                            f"sessions is within measurement error and should not "
+                            f"be interpreted as improvement or decline."))
 
     # compensation
     if a["compensated_reps"]:
@@ -860,6 +958,10 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .p-primary{background:#dbeafe;color:#1e40af}.p-supporting{background:#f1f5f9;color:#475569}
 .empty{padding:26px;text-align:center;color:#94a3b8;background:#f8fafc;border-radius:6px}
 .foot{margin-top:30px;padding-top:14px;border-top:1px solid #e2e8f0;color:#94a3b8;font-size:11px}
+.scope{background:#7f1d1d;color:#fee2e2;font-weight:800;font-size:12px;letter-spacing:.02em;
+       padding:10px 14px;border-radius:6px;margin:0 0 18px;line-height:1.45}
+.scope-foot{margin-top:10px;padding:9px 12px;background:#fef2f2;border-left:4px solid #dc2626;
+            color:#7f1d1d;border-radius:0 4px 4px 0;font-size:10.5px;line-height:1.5}
 .tools{max-width:1060px;margin:0 auto 14px;display:flex;gap:9px}
 button{font:inherit;font-weight:700;padding:9px 18px;border-radius:7px;border:1px solid #cbd5e1;
        background:#fff;cursor:pointer}
@@ -915,15 +1017,18 @@ def render_html(session, a, notes):
         for q in a["quality"]) or \
         "<tr><td colspan='4' style='color:#94a3b8'>No joint mapping for this exercise.</td></tr>"
 
+    def _sp(v):
+        return "—" if v is None else f"{v:.2f}"
     rep_rows = "".join(
         f"<tr><td class='num'>{r.get('rep_number','')}</td>"
         f"<td class='num'>{r.get('max_angle',0):.1f}°</td>"
         f"<td class='num'>{r.get('rom',0):.1f}°</td>"
         f"<td class='num'>{r.get('peak_velocity',0):.0f}</td>"
-        f"<td class='num'>{r.get('smoothness',0):.2f}</td>"
+        f"<td class='num'>{_sp(r.get('sparc'))}</td>"
+        f"<td class='num'>{_sp(r.get('ldlj'))}</td>"
         f"<td>{'✔ clean' if r.get('is_successful') else _esc(', '.join(r.get('errors',[])) or 'flagged')}</td>"
         f"</tr>" for r in a["rep_history"]) or \
-        "<tr><td colspan='6' style='color:#94a3b8'>No completed repetitions.</td></tr>"
+        "<tr><td colspan='7' style='color:#94a3b8'>No completed repetitions.</td></tr>"
 
     comp_rows = "".join(
         f"<tr><td class='num'>{c['t']:.1f}s</td>"
@@ -935,6 +1040,27 @@ def render_html(session, a, notes):
     notes_html = "".join(
         f"<div class='note {k}'>{_esc(t)}</div>" for k, t in notes)
 
+    gm = session.get("game_metrics") or {}
+    game_name = session.get("game") or ""
+    gm_rows = ""
+    if gm:
+        pairs = [(k, v) for k, v in gm.items()
+                 if k != "score_kind" and v is not None]
+        if pairs:
+            gm_rows = (
+                "<h2>Game task metrics</h2>"
+                "<p style='margin:0 0 8px;color:#64748b;font-size:12px'>"
+                "Task counts from the game UI. Angle / ROM / reps above are "
+                "engine-validated and are the clinical source of truth.</p>"
+                "<table><thead><tr><th>Measure</th><th class='num'>Value</th></tr></thead><tbody>"
+                + "".join(
+                    f"<tr><td>{_esc(k)}</td><td class='num'>{_esc(v)}</td></tr>"
+                    for k, v in pairs)
+                + "</tbody></table>")
+    sub = f"{ex} · {_esc(a['side'])} side · {_esc(when)}"
+    if game_name:
+        sub = f"{_esc(game_name)} · " + sub
+
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <title>Session Report — {ex} — {_esc(when)}</title><style>{CSS}</style></head>
@@ -944,8 +1070,9 @@ def render_html(session, a, notes):
   <button onclick="history.back()">← Back</button>
 </div>
 <div class="sheet">
+  {f'<div class="scope">{_esc(IU.BANNER)}</div>' if IU.BANNER else ''}
   <h1>Exercise Session Report</h1>
-  <p class="sub">{ex} · {_esc(a['side'])} side · {_esc(when)}</p>
+  <p class="sub">{sub}</p>
 
   <div class="meta">
     <div><div class="k">Patient</div><div class="v">{_esc(patient)}</div></div>
@@ -981,14 +1108,20 @@ def render_html(session, a, notes):
     <th>Confidence</th></tr></thead><tbody>{q_rows}</tbody></table>
 
   <h2>Repetition breakdown</h2>
+  <p style="margin:0 0 8px;color:#64748b;font-size:12px">
+    SPARC and LDLJ are published movement-smoothness measures (both negative;
+    closer to zero is smoother). SPARC is largely independent of how long the
+    movement took, so a slower performance is not penalised.</p>
   <table><thead><tr><th class="num">#</th><th class="num">Peak</th>
     <th class="num">ROM</th><th class="num">Peak vel (°/s)</th>
-    <th class="num">Smoothness</th><th>Form</th></tr></thead>
+    <th class="num">SPARC</th><th class="num">LDLJ</th><th>Form</th></tr></thead>
     <tbody>{rep_rows}</tbody></table>
 
   <h2>Compensation &amp; form events</h2>
   <table><thead><tr><th class="num">At</th><th class="num">Duration</th>
     <th>Event</th></tr></thead><tbody>{comp_rows}</tbody></table>
+
+  {gm_rows}
 
   <h2>Interpretation</h2>
   {notes_html}
@@ -996,10 +1129,14 @@ def render_html(session, a, notes):
   <div class="foot">
     Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} from
     {a['frames']} recorded frames by the Kinect Rehabilitation Suite.
+    Smoothness: SPARC (Balasubramanian et al., J NeuroEng Rehabil 2015) and
+    log dimensionless jerk; both reported with excellent reliability
+    (ICC &gt; 0.9) for reaching movements. Minimal detectable change for this
+    joint: ±{a.get('mdc', 8):.1f}°.
     Normative range-of-motion reference: AAOS. Angles are derived from Kinect
     skeleton tracking and are subject to sensor error; tracking confidence is
-    reported above. This report supports, and does not replace, clinical
-    judgement.
+    reported above.
+    {f'<div class="scope-foot">{_esc(IU.REPORT_FOOTER)}</div>' if IU.REPORT_FOOTER else ''}
   </div>
 </div></body></html>"""
 

@@ -16,7 +16,10 @@
     "joints"
   ],
   "properties": {
-    "schema_version": { "type": "string", "const": "1.0" },
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
     "frame_id": {
       "type": "string",
       "description": "Unique id for this frame (uuid4 or monotonic 'source_id:sequence')."
@@ -28,7 +31,15 @@
     "source_type": {
       "type": "string",
       "description": "Kind of producer. 'fusion' is the merged output.",
-      "enum": ["kinect", "webcam4k", "insta360", "laptop_webcam", "imu_band", "simulator", "fusion"]
+      "enum": [
+        "kinect",
+        "webcam4k",
+        "insta360",
+        "laptop_webcam",
+        "imu_band",
+        "simulator",
+        "fusion"
+      ]
     },
     "captured_at": {
       "type": "number",
@@ -37,14 +48,24 @@
     "coordinate_space": {
       "type": "string",
       "description": "'device' = raw, in the producer's own reference frame. 'world' = calibrated into the shared room coordinate system (fusion output).",
-      "enum": ["device", "world"]
+      "enum": [
+        "device",
+        "world"
+      ]
     },
     "unit": {
       "type": "string",
-      "enum": ["meters", "millimeters", "normalized"]
+      "enum": [
+        "meters",
+        "millimeters",
+        "normalized"
+      ]
     },
     "subject_id": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "The person being tracked, when known (e.g. 'patient-123'). null if unassigned."
     },
     "joints": {
@@ -54,13 +75,27 @@
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["x", "y", "z", "confidence", "tracked"],
+        "required": [
+          "x",
+          "y",
+          "z",
+          "confidence",
+          "tracked"
+        ],
         "properties": {
-          "x": { "type": "number" },
-          "y": { "type": "number" },
-          "z": { "type": "number" },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          },
           "confidence": {
-            "type": "number", "minimum": 0.0, "maximum": 1.0,
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
             "description": "Producer's quality estimate for this joint. Fusion uses it to pick the best source; games use it to decide whether to render an effect."
           },
           "tracked": {
@@ -71,12 +106,83 @@
       },
       "propertyNames": {
         "enum": [
-          "SpineBase", "SpineMid", "SpineShoulder", "Neck", "Head",
-          "ShoulderLeft", "ElbowLeft", "WristLeft", "HandLeft", "HandTipLeft", "ThumbLeft",
-          "ShoulderRight", "ElbowRight", "WristRight", "HandRight", "HandTipRight", "ThumbRight",
-          "HipLeft", "KneeLeft", "AnkleLeft", "FootLeft",
-          "HipRight", "KneeRight", "AnkleRight", "FootRight"
+          "SpineBase",
+          "SpineMid",
+          "SpineShoulder",
+          "Neck",
+          "Head",
+          "ShoulderLeft",
+          "ElbowLeft",
+          "WristLeft",
+          "HandLeft",
+          "HandTipLeft",
+          "ThumbLeft",
+          "ShoulderRight",
+          "ElbowRight",
+          "WristRight",
+          "HandRight",
+          "HandTipRight",
+          "ThumbRight",
+          "HipLeft",
+          "KneeLeft",
+          "AnkleLeft",
+          "FootLeft",
+          "HipRight",
+          "KneeRight",
+          "AnkleRight",
+          "FootRight"
         ]
+      }
+    },
+    "extras": {
+      "type": "object",
+      "description": "Non-positional signals a sensor measured. Optional, free-form, every key optional for consumers. Exists so a device can report what it knows beyond joint XYZ without a schema change - notably the Kinect's own hand-grasp classifier and joint-orientation quaternions, which the angle engine needs for the grasp games and for neck rotation.",
+      "properties": {
+        "hand_left": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "(HandState, confidence). HandState: 0 unknown, 1 not tracked, 2 open, 3 closed, 4 lasso."
+        },
+        "hand_right": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "(HandState, confidence)."
+        },
+        "quat_head": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4,
+          "description": "(w, x, y, z) head orientation."
+        },
+        "quat_neck": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4,
+          "description": "(w, x, y, z) neck orientation."
+        },
+        "quat_spine_shoulder": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4,
+          "description": "(w, x, y, z) SpineShoulder orientation; last-resort yaw source."
+        }
       }
     }
   }
