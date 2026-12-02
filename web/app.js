@@ -416,6 +416,7 @@ let gameScore = 0;
 let countingDown = false;
 let sessionLenMode = "free";     // "free" | "180" (3 min countdown)
 let sessionStartT = 0;
+let arcadeInst = null;      // instance for arcade-style games (game.arcade + game.make())
 
 function openGame(game) {
   currentGame = game;
@@ -520,7 +521,7 @@ async function startGameSession() {
   sessionActive = true;
   sessionStartT = performance.now();
   GameDiff.sync(diffVal.charAt(0).toUpperCase() + diffVal.slice(1), 1);
-  if (isArcade) arcadeInst = currentGame.make();
+  if (currentGame.arcade) arcadeInst = currentGame.make();
   else currentGame.init();
   gameScore = 0; Level.level = 1; Level.score = 0;
   $("ctl-play").textContent = "⏸";

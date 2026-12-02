@@ -72,12 +72,21 @@ def check_kinect(seconds: float) -> None:
     head("2. Kinect V2 chain")
     try:
         from kinect_reader import JointFrameReader, KINECT_AVAILABLE
+        from kinect_reader import KINECT_IMPORT_ERROR
     except Exception as e:
         fail(f"cannot import src/kinect_reader.py: {e}",
              "Run this from the project root: python tools/sensor_doctor.py")
         return
 
+    if not KINECT_AVAILABLE and KINECT_IMPORT_ERROR and "Kinect20" in KINECT_IMPORT_ERROR:
+        fail("pykinect2 is installed, but Kinect20.dll is missing: the Kinect for Windows "
+             "SDK 2.0 (or Runtime 2.0) is not installed on this PC.",
+             "Install 'Kinect for Windows SDK 2.0' from Microsoft (KinectSDK-v2.0_1409-Setup.exe), "
+             "plug the sensor into a USB 3.0 port, then rerun this doctor.")
+        return
     if not KINECT_AVAILABLE:
+        if KINECT_IMPORT_ERROR:
+            say(INFO, f"import error: {KINECT_IMPORT_ERROR}")
         fail("pykinect2 did not import, so the Kinect path is dead before it starts.",
              "pip install pykinect2 comtypes, and install the Kinect for Windows SDK 2.0. "
              "If pykinect2 is installed but still fails, apply the two patches in README "

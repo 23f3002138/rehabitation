@@ -19,13 +19,15 @@ with warnings.catch_warnings():
 
 # Try to import PyKinect2 and comtypes; fail silently if dll is not present
 KINECT_AVAILABLE = False
+KINECT_IMPORT_ERROR = None  # why the Kinect path is unavailable, for diagnostics
 try:
     from pykinect2 import PyKinectV2
     from pykinect2 import PyKinectRuntime
     import ctypes
     KINECT_AVAILABLE = True
-except Exception:
+except Exception as _e:
     KINECT_AVAILABLE = False
+    KINECT_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
 
 class JointFrameReader:
     def __init__(self, mode="simulated", exercise_name="Shoulder Flexion"):
