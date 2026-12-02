@@ -1,150 +1,184 @@
-# Real-Time Kinect Upper Limb Rehabilitation System
+# Rehabilitation Motion Games
 
-> **This folder is the whole system.** `src/` + `web/` are the app (front end,
-> engine, reports); `rehax/` is the modular multi-sensor backend. Two ways to run:
->
-> **A. Standalone (single sensor)** — the classic app:
-> ```powershell
-> pip install numpy opencv-python
-> python src\game_server.py            # simulator by default; opens http://localhost:8765
-> ```
->
-> **B. Real sensors as separate processes** — pure-stdlib bus, no pyzmq, no
-> "fused" stream. The built-in Simulator is the default; each sensor is its own
-> folder in `rehax/sensors/` and appears in the source dropdown only while its
-> process runs (real sensors show nothing when no one is in view):
-> ```powershell
-> pip install numpy opencv-python mediapipe    # mediapipe only for a real webcam
-> python src\game_server.py                    # built-in Simulator; auto-starts the bus
-> python -m rehax.sensors.kinect               # a sensor you have -> appears in the dropdown
-> python -m rehax.sensors.webcam               # turns the camera ON
-> ```
-> Details: `docs/MODULAR_BACKEND.md`.
+A markerless motion-tracking rehab system that turns physiotherapy exercises into
+browser games. You move in front of a **Kinect V2** or an ordinary **webcam**; the
+system tracks your skeleton, measures joint angles, counts valid repetitions, and
+drives one of **27 games** with your movement. Every session is saved with a report.
 
+No markers, no controllers, just your body.
 
-A markerless, real-time computer vision system designed for upper-limb physiotherapy. This system tracks body movements, calculates joint angles, counts exercise repetitions, detects compensatory movements, and implements interactive physical rehabilitation games to increase patient engagement.
-
-Developed in Python, this system supports three input backends:
-1. **Microsoft Kinect V2 Sensor**: Connected via the Kinect 2.0 SDK and `pykinect2`.
-2. **Standard PC Webcam (MediaPipe)**: Tracks upper-limb skeletal joints via MediaPipe Tasks Pose Landmarker.
-3. **Synthetic Movement Simulator**: Generates smooth 3D joint coordinate streams representing typical rehab movements for hardware-free testing.
+> **Note:** This is a research and patient-engagement tool, not a certified
+> medical device. Its angle measurements have not been clinically validated.
 
 ---
 
-## 1. Mathematical Biomechanics
+## Features
 
-The tracking space relies on a 3D Cartesian Coordinate system $(X, Y, Z)$ measured in meters. Joint locations are denoted as $P_{\text{joint}} = (x, y, z)$.
+- **Three motion sources**
+  - **Kinect V2**: full 3D skeleton (25 joints) with real depth.
+  - **Webcam**: any PC or laptop camera, using Google MediaPipe Pose.
+  - **Simulator** (built in): synthetic movement, so you can try everything with no hardware.
+- **12 clinical exercises** with live angle, range of motion, velocity and rep counting:
+  Elbow, Knee, Shoulder and Hip Flexion–Extension, Shoulder and Hip Abduction–Adduction,
+  Hip Internal–External Rotation, Neck Flexion–Extension, Neck Lateral Flexion,
+  Neck Rotation, Trunk Flexion (Sit-Up), and Sit-to-Stand.
+- **Only valid reps score.** The engine checks each repetition for correct form and
+  flags compensation such as leaning or shoulder hiking.
+- **27 games**, each tied to a real movement (see below), with difficulty levels,
+  sound, and a live avatar of your body.
+- **Live Tracking view** with a 3D skeleton, joint coordinates, and CSV export.
+- **Reports** per patient and session: range of motion over time, movement
+  smoothness (SPARC / LDLJ), symmetry, and rep-by-rep detail.
 
-### 1.1 Elbow Flexion/Extension Angle
-The elbow angle is defined as the interior angle between the upper arm vector and the forearm vector.
-* **Upper Arm Vector**: $\vec{u} = P_{\text{shoulder}} - P_{\text{elbow}}$
-* **Forearm Vector**: $\vec{v} = P_{\text{wrist}} - P_{\text{elbow}}$
-* **Elbow Angle ($\theta_e$)**:
-  $$\theta_e = \arccos\left( \frac{\vec{u} \cdot \vec{v}}{\|\vec{u}\| \|\vec{v}\|} \right) \times \frac{180^\circ}{\pi}$$
-  * A fully extended (straight) arm yields $\approx 180^\circ$.
-  * A fully flexed (bent) arm yields $\approx 35^\circ - 50^\circ$.
+## Games
 
-### 1.2 Shoulder Flexion/Abduction Angle
-Shoulder angles are measured relative to the downward torso vertical vector ($\vec{w}$) to evaluate range of motion (ROM) independently of physical height.
-* **Torso Vertical Vector**: $\vec{w} = P_{\text{spine\_mid}} - P_{\text{spine\_shoulder}}$ (derived from the patient's spine coordinates to automatically compensate for leaning or slouched posture).
-* **Upper Arm Vector**: $\vec{u} = P_{\text{elbow}} - P_{\text{shoulder}}$
-* **Shoulder Angle ($\theta_s$)**:
-  $$\theta_s = \arccos\left( \frac{\vec{u} \cdot \vec{w}}{\|\vec{u}\| \|\vec{w}\|} \right) \times \frac{180^\circ}{\pi}$$
-  * Arm resting at side yields $0^\circ$.
-  * Arm raised horizontal (forward or sideways) yields $90^\circ$.
-  * Arm raised overhead yields $180^\circ$.
-
-### 1.3 Kinematics Derivatives
-We calculate velocity ($\omega$) and acceleration ($\alpha$) from the angle time-series to monitor movement smoothness:
-* **Angular Velocity**: $\omega_t = \frac{\theta_t - \theta_{t-1}}{\Delta t}$
-* **Angular Acceleration**: $\alpha_t = \frac{\omega_t - \omega_{t-1}}{\Delta t}$
+| Game | Movement trained |
+|---|---|
+| Apple Pick & Drop, Curtain Pull, Bucket Pour | Elbow flexion–extension |
+| Pedal Power | Knee flexion–extension |
+| Star Catcher | Shoulder flexion |
+| Wing Flight, Scarecrow Arms | Shoulder abduction |
+| Step Climber, Marching Band | Hip flexion |
+| Tide Pools | Hip abduction |
+| Woodpecker, Yes / No Nod | Neck flexion–extension |
+| Metronome | Neck lateral flexion |
+| Owl Watch, Lookout Tower | Neck rotation |
+| Rise & Launch | Sit-to-stand |
+| Balloon Popping, Goalkeeper, Monster Blaster, High Shelf Reach, Door Knob Turn, Crossing Guard, Zip & Zip | Free reaching (both arms) |
+| Rehab Runner | Running in place |
+| Ice Skater | Balance and weight shift |
+| Duck & Cover, Launch Pad | Squat and jump |
 
 ---
 
-## 2. Directory Structure
+## Requirements
 
-The project directory structure is laid out as follows:
+- Windows 10 or 11
+- Python 3.10+ (tested on 3.13)
+- A modern browser (Chrome or Edge)
+- **Webcam mode:** any built-in or USB camera
+- **Kinect mode:** Kinect V2 sensor with its PC adapter, a USB 3.0 port, and the
+  [Kinect for Windows SDK 2.0](https://www.microsoft.com/en-us/download/details.aspx?id=44561)
 
-```
-RehabilitationSystem/
-├── assets/                  # Models (e.g. pose_landmarker_full.task) and graphical assets
-├── docs/                    # Technical documentation
-├── src/                     # Source Code files
-│   ├── main.py              # Main desktop GUI and Tkinter control center
-│   ├── kinect_reader.py     # Threaded skeleton tracking interface (Kinect, MP, Sim)
-│   ├── angle_calculator.py  # 3D vector math and kinematics functions
-│   ├── exercise_detector.py # State machine for repetition counting & posture analysis
-│   ├── game_controller.py   # Rehabilitation games mechanics (Balloon Pop, Target Reach)
-│   └── database.py          # SQLite persistence adapter
-├── tests/                   # Automated unit test suite
-│   ├── angle_calculator_test.py
-│   ├── exercise_detector_test.py
-│   └── database_test.py
-├── datasets/                # Saved exercise patterns
-├── reports/                 # Exported session reports
-├── unity/                   # Placeholders for future Unity game bindings
-└── README.md                # System Documentation (This file)
+## Installation
+
+```powershell
+git clone https://github.com/23f3002138/rehabitation.git
+cd rehabitation
+pip install numpy opencv-python mediapipe
 ```
 
----
+For the Kinect, also install the SDK above, then:
 
-## 3. Installation & Setup
-
-### Prerequisites
-* Windows 10 or 11
-* Python 3.8+ (Tested on Python 3.13.1)
-* *Optional for Kinect*: Microsoft Kinect SDK v2.0
-
-### Installing Python Dependencies
-Execute the following command in the workspace directory to install dependencies:
-```bash
-pip install numpy opencv-python pillow matplotlib mediapipe comtypes
+```powershell
+pip install pykinect2 comtypes
 ```
 
-### PyKinect2 Compatibility Patch
-If utilizing a physical Kinect V2 sensor, the standard `pykinect2` package from PyPI contains legacy code that fails on modern Python 3.8+ versions due to `time.clock()` removal. A patch has been applied to replace:
-1. `time.clock()` $\rightarrow$ `time.perf_counter()` in `PyKinectRuntime.py`
-2. `assert sizeof(tagSTATSTG) == 72` $\rightarrow$ `assert sizeof(tagSTATSTG) in [72, 80]` in `PyKinectV2.py` (resolving 64-bit alignment size assertions).
+> The PyPI `pykinect2` package needs two small patches on modern Python:
+> in `PyKinectRuntime.py`, change `time.clock()` to `time.perf_counter()`; in
+> `PyKinectV2.py`, change `assert sizeof(tagSTATSTG) == 72` to
+> `assert sizeof(tagSTATSTG) in [72, 80]`.
 
 ---
 
-## 4. How to Run
+## How to run
 
-1. Navigate to the project source directory:
-   ```bash
-   cd RehabilitationSystem/src
-   ```
-2. Start the main desktop interface:
-   ```bash
-   python main.py
-   ```
+Run every command from the `rehabitation` folder.
 
-### 4.1 GUI Operating Instructions
+### 1. Start the game server
 
-* **Sidebar Panel**:
-  * **Active Patient**: Register a patient under the "Patient Profiles" tab, then select them from the sidebar dropdown.
-  * **Exercise Selection**: Choose any of the 10 supported exercises:
-    1. Elbow Flexion–Extension (Single-Vertex Angle)
-    2. Knee Flexion–Extension (Single-Vertex Angle)
-    3. Shoulder Flexion–Extension (Segment-vs-Body Frame, sagittal plane)
-    4. Shoulder Abduction–Adduction (Segment-vs-Body Frame, frontal plane)
-    5. Hip Flexion–Extension (Segment-vs-Body Frame, sagittal plane)
-    6. Hip Abduction–Adduction (Segment-vs-Body Frame, frontal plane)
-    7. Hip Internal–External Rotation (Rotation About an Axis, seated shank method)
-    8. Neck Flexion–Extension (Segment-vs-Body Frame, sagittal plane)
-    9. Neck Lateral Flexion (Segment-vs-Body Frame, frontal plane)
-    10. Neck Rotation (Head JointOrientation quaternion yaw)
-  * **Body Side**: Select Right or Left limb for unilateral exercises.
-  * All exercises output: live angle, ROM (θmax − θmin), angular velocity (central difference, (θt+1 − θt-1)/2Δt), angular acceleration ((θt+1 − 2θt + θt-1)/Δt²), movement smoothness (jerk-based, 0–1), compensation status (trunk lean, pelvic tilt, shoulder hiking, etc. vs a neutral-pose calibration), valid/invalid repetition, and total rep count. A per-session CSV report (summary + rep-by-rep + raw trajectory) is exported to `reports/`. The exercise mathematics live in `src/exercises.py`.
-  * **Target ROM Angle**: Set the therapist's target angle constraint (e.g. $120^\circ$).
-  * **Start Session**: Click to begin logging repetitions.
-* **Live Tracking Tab**:
-  * Visualizes the live 3D skeleton overlay.
-  * Displays the rep count, current angle, form alerts (e.g., "Keep your elbow straight!"), and a dynamic mini-graph of the joint angle timeline.
-* **Rehab Games Tab**:
-  * Select **Balloon Pop** or **Target Reach**.
-  * Hand cursor coordinates are mapped relative to the patient's shoulder. Pop balloons/reach targets to score points and automatically log exercise metrics.
-* **Therapist Dashboard**:
-  * Shows patient session history summaries.
-  * Renders a Matplotlib progression chart tracking Range of Motion improvements over time.
-  * **Trajectory Window**: Double-click any row in the history table to open a detailed overlay showing the exact angular path and timing for that session.
+```powershell
+python src\game_server.py
+```
+
+This opens **http://localhost:8765** in your browser. The **Simulator** is selected
+by default, so every game already works without a sensor.
+
+### 2. Connect a real sensor (optional)
+
+Open a **second terminal** and start the sensor you have:
+
+```powershell
+python -m rehax.sensors.webcam      # webcam (turns the camera on)
+python -m rehax.sensors.kinect      # Kinect V2
+```
+
+Within a few seconds the sensor appears in the **source dropdown** at the top right
+of the page. Select it.
+
+- **Webcam:** stand about 2 m back so your body is in view, in good light.
+- **Kinect:** stand 2–3 m in front of the sensor.
+- To use a different camera, run `$env:REHAX_CAMERA=1` before starting the webcam sensor.
+
+### 3. Play
+
+1. Open **Games** and pick a game.
+2. Choose the difficulty and side (left or right).
+3. Press **▶**. After a 3-2-1 countdown the session starts recording.
+4. Press **▶** again to stop and see your score summary.
+
+To measure without a game, use **Live Tracking**: add a patient, pick an exercise,
+and click **Start Session**. Past sessions appear under **Reports**.
+
+---
+
+## Troubleshooting
+
+Run the built-in health check. It tests the Python packages, the Kinect, the webcam
+and the sensor connection, and tells you exactly what to fix:
+
+```powershell
+python tools\sensor_doctor.py
+```
+
+| Problem | Fix |
+|---|---|
+| Sensor not in the dropdown | Keep the sensor's terminal running; the game server must be running too. |
+| "Sensor connected. No body in view." | Step back so your body is in frame; check the camera is on and well lit. |
+| Kinect: `Kinect20.dll` missing | Install the Kinect for Windows SDK 2.0. |
+| Left and right feel swapped | Change **View** (mirror) in the game's ⚙ settings panel. |
+
+## Running the tests
+
+```powershell
+pip install pytest
+python -m pytest tests rehax/tests
+node tools\check_web_bundle.js
+```
+
+---
+
+## How it works
+
+```
+ Kinect V2 ─┐
+ Webcam ────┼─► sensor process ─► local message hub ─► game server ─► browser games
+ Simulator ─┘   (rehax/sensors)    (127.0.0.1:5570)     (src/)          (web/)
+```
+
+Each sensor runs as its own process and publishes skeleton frames to a small local
+hub written in pure Python. The game server reads frames from the source you
+selected, computes joint angles, validates reps, and streams the results to the
+browser, where the games are drawn on an HTML canvas.
+
+**Angle maths.** Joints are 3D points in metres. The elbow angle is the angle between
+the upper arm (shoulder − elbow) and the forearm (wrist − elbow):
+
+θ = arccos( (u · v) / (|u| |v|) )
+
+Shoulder and hip angles are measured against the patient's own trunk axis, so
+leaning or slouching does not distort them. Velocity and acceleration come from
+finite differences of the angle over time.
+
+## Project structure
+
+```
+src/      game server, angle and exercise engine, reports, database
+web/      browser app: games, avatar, live tracking, reports pages
+rehax/    sensor processes (Kinect, webcam, simulator) and the message hub
+tests/    unit tests for the engine
+tools/    sensor_doctor.py health check, accuracy and web checks
+assets/   MediaPipe pose model
+docs/     design notes for the games, backend and reports
+legacy/   old Tkinter app, kept for reference only
+```
